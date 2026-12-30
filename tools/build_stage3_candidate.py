@@ -1,0 +1,191 @@
+# SPDX-License-Identifier: MIT
+"""Stage-3 integrated candidate: original-music base with the
+raw-cache layer removed (arrange_music_stub) plus the arrange
+streaming resident, the Normal/Arrange label swap and the
+stereo-fixed patch, integrated into the F-style extension.
+
+This is f_style_integration.generate with four deltas:
+  1. the music module is arrange_music_stub (no cache, no reader
+     hooks on MUSIC_SITES);
+  2. the arrange resident blob is built (build_arrange_resident)
+     and appended after the tasks components, and its init is
+     passed as the initializer's display_init slot;
+  3. BOOT patches are added: issue/stop/driver-init hooks for
+     the arrange resident, the two sound-option label words and
+     the stereo-fix word.  Every patch's before-word is verified
+     against the target BOOT bytes at build time;
+  4. the report records the arrange placement and the tick-hook
+     status (the periodic tick site is a separate runtime
+     determination; without it the resident is built with the
+     no-op tick stub and cannot sustain playback).
+"""
+import struct
+from pathlib import Path
+from resident_loader import Asm, need
+import f_style_integration as base_integration
+
+# BOOT patch sites (addresses in the target BOOT image).
+ISSUE_ADDR = 0x80034170
+STOP_ADDR = 0x800342D4
+DRIVER_INIT_ADDR = 0x80033F4C
+STEREO_SETTER_ADDR = 0x800432CC
+LABEL_MONO_ADDR = 0x800B6504 + 40    # record ID 0x2501 (mono slot)
+LABEL_STEREO_ADDR = 0x800B655C + 40  # record ID 0x2502 (stereo slot)
+DISPLACED_LW = 0x8F825B68            # lw $v0, 0x5b68($gp)
+JAL_DRIVER_INIT_OLD = 0x0C000000 | ((0x800432E0 >> 2) & 0x3FFFFFF)
+LABEL_MONO_BEFORE = 0xDAD8BDD1
+LABEL_STEREO_BEFORE = 0x99DBB5A8
+LABEL_ARRANGE_AFTER = 0xA7E2DB91     # bytes 91 DB E2 A7
+LABEL_NORMAL_AFTER = 0xDACDE6BD      # bytes BD E6 CD DA
+STEREO_BEFORE = 0x34020001           # ori $v0, $zero, 1
+STEREO_AFTER = 0x34020000            # ori $v0, $zero, 0
+
+
+def _jal(target):
+    return 0x0C000000 | ((target >> 2) & 0x3FFFFFF)
+
+
+def _boot_word(target_bytes, address):
+    off = address - 0x80030000 + 2048
+    need(0 <= off <= len(target_bytes) - 4, 'BOOT patch site in range')
+    return struct.unpack_from('<I', target_bytes, off)[0]
+
+
+def generate_stage3(original, target, map_bytes, music_profile,
+                    target_profile, f_assets, *, zig, audio_dir,
+                    arrange_work, tick=None):
+    import arrange_music_stub as music
+    import music_cache_extension as music_full  # old_patches only
+    import f_style_scatter as scatter
+    import f_style_asset_init as assets_init
+    import f_style_tasks as tasks
+    import skip_component_layout as layout
+    import skip_full_resident as legacy_module
+    import map_asset_preflight as assets
+    import mapped_final_prompt_adapter as adapter
+    import map_postdecode_hook as post
+    import resident_loader as loader
+    import build_arrange_resident as arrange_build
+    need(loader.sha(original) == loader.ORIGINAL_SHA and
+         loader.sha(map_bytes) == legacy_module.MAP_SHA,
+         'authenticated original inputs')
+    need(music.END == scatter.MUSIC_METADATA_END,
+         'fixed adopted music metadata ownership')
+    baseline, meta = music.generate(
+        music_profile['catalog'],
+        {int(k): v for k, v in music_profile['directory_words'].items()},
+        music_profile['revision'])
+    need(meta['reader_entry'] is None, 'stub has no reader entry')
+    core = baseline[:65536]
+    legacy = meta['legacy_layout']
+    c = legacy['components']
+    prepared, pm = base_integration.prepared_components(core, legacy,
+                                                        scatter.BASE)
+    need(len(prepared) <= 0x4000, 'input code reservation')
+    extension = bytearray(prepared.ljust(0x4000, b'\0'))
+    groups = {}
+    cursor = layout.ADDR['decoded']
+    for index, offset, packed, size, crc in assets.GROUPS:
+        groups[index] = cursor
+        cursor += size
+    code, aa = assets_init.generate(scatter.BASE + len(extension),
+                                    groups, f_assets)
+    extension.extend(code)
+    extension.extend(bytes((-len(extension)) % 16))
+    code, tm = tasks.integrated_components(
+        scatter.BASE + len(extension), core, legacy,
+        palette_show=aa.labels['palette_show'],
+        palette_hide=aa.labels['digit_hide'])
+    extension.extend(code)
+    extension.extend(bytes((-len(extension)) % 16))
+
+    # --- arrange resident, linked at the next free address ---
+    arrange_base = scatter.BASE + len(extension)
+    audio_dir = Path(audio_dir)
+    build_tick = None
+    if tick:
+        # tick: (hook_addr, before_word, displaced_asm, resume_addr)
+        build_tick = (tick[0], tick[2], tick[3])
+    blob, arep = arrange_build.build(
+        Path(zig), Path(arrange_work), arrange_base,
+        audio_dir / 'tracks.json', audio_dir / 'pair_map.json',
+        tick=build_tick)
+    extension.extend(blob)
+    extension.extend(bytes((-len(extension)) % 16))
+    arrange_init = int(arep['symbols']['arrange_init'], 16)
+
+    init, ia = base_integration.initializer(
+        scatter.BASE + len(extension), meta['init_entry'],
+        pm['adapter_entries']['init'], arrange_init)
+    extension.extend(init)
+    extension.extend(bytes((-len(extension)) % 2048))
+    extension = bytes(extension)
+    edits = list(pm['core_edits']) + list(tm['core_edits'])
+    master = c['presentation_master']
+    off = master['base'] - layout.CODE
+    part = core[off:off + master['bytes']]
+    old_call = 0x0c000000 | ((c['miss_addon']['base'] >> 2) & 0x3ffffff)
+    new_call = 0x0c000000 | ((aa.labels['entry'] >> 2) & 0x3ffffff)
+    locations = [i for i in range(0, len(part), 4)
+                 if struct.unpack_from('<I', part, i)[0] == old_call]
+    need(len(locations) == 1, 'unique prior asset-addon callback')
+    edits.append((master['base'] + locations[0], old_call, new_call))
+    sm = scatter.build(core, baseline[65536:], extension, edits)
+    image = base_integration.replace_core_words(core, edits) + \
+        baseline[65536:] + extension
+    patches = list(music_full.old_patches(legacy))
+    patches = [(address, before,
+                (0x08000000 | ((pm['adapter_entries']['counter'] >> 2)
+                               & 0x3ffffff))
+                if address == adapter.HOOKS['counter'][0] else
+                (0x0c000000 | ((pm['postdecode_entries']['entry'] >> 2)
+                               & 0x3ffffff))
+                if address == post.CALLSITE else after)
+               for address, before, after in patches]
+    patches += pm['boot_hooks'] + tm['boot_hooks']
+
+    # --- stage-3 BOOT patches, before-words verified here ---
+    sym = arep['symbols']
+    stage3_patches = [
+        (ISSUE_ADDR, DISPLACED_LW, _jal(int(sym['arrange_hook_issue'], 16))),
+        (STOP_ADDR, DISPLACED_LW, _jal(int(sym['arrange_hook_stop'], 16))),
+        (DRIVER_INIT_ADDR, JAL_DRIVER_INIT_OLD,
+         _jal(int(sym['arrange_hook_driver_init'], 16))),
+        (LABEL_MONO_ADDR, LABEL_MONO_BEFORE, LABEL_ARRANGE_AFTER),
+        (LABEL_STEREO_ADDR, LABEL_STEREO_BEFORE, LABEL_NORMAL_AFTER),
+        (STEREO_SETTER_ADDR, STEREO_BEFORE, STEREO_AFTER),
+    ]
+    for address, before, _after in stage3_patches:
+        need(_boot_word(target, address) == before,
+             'stage-3 patch preimage at 0x%08x' % address)
+    patches += stage3_patches
+    if tick:
+        tick_addr, tick_before, _asm, _resume = tick
+        need(_boot_word(target, tick_addr) == tick_before,
+             'tick patch preimage')
+        patches.append((tick_addr, tick_before,
+                        _jal(int(sym['arrange_hook_tick'], 16))))
+
+    contract = loader.make_contract(
+        target, loader.sha(target), image, patches, layout.CODE,
+        layout.CODE_END, init_entry=ia.labels['init'],
+        metadata_ranges=[(0x80210000, 0x80220000)],
+        data_ranges=[(0x80220000, layout.END), tuple(sm['metadata']),
+                     scatter.STATE, scatter.old.PAYLOAD],
+        scatter_manifest=sm, target_profile=target_profile)
+    report = dict(
+        schema='new-stage3-arrange-candidate-v1',
+        status='UNVERIFIED_LIVE_TRIAL_CANDIDATE',
+        prepared=pm, display=tm, asset_callbacks=dict(aa.labels),
+        asset_patch_count=len(aa.patch_plan),
+        init_entry=ia.labels['init'], core_edits=edits,
+        extension_bytes=len(extension),
+        music_stub=dict(status=meta['status'],
+                        extension_used_bytes=meta['extension_used_bytes']),
+        arrange=dict(base=hex(arrange_base), blob_bytes=len(blob),
+                     blob_sha256=arep['blob_sha256'],
+                     symbols=arep['symbols'],
+                     tick_hook=(hex(tick[0]) if tick else None),
+                     tick_stubbed=tick is None),
+        runtime_verified=False, visual_equality_verified=False)
+    return image, contract, report

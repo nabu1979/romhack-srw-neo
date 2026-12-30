@@ -1,0 +1,537 @@
+#include "arrange.h"
+
+struct arrange_state *const arrange_state_ptr =
+    (struct arrange_state *)(uintptr_t)ARRANGE_STATE_ADDR;
+
+#define S (arrange_state_ptr)
+#define MODE_NORMAL 0u
+#define MODE_ARRANGE 1u
+#define MAGIC 0x3141524eu /* 'NAR1' */
+
+typedef uint32_t (*prepare_fn)(uint32_t, uint32_t, uint32_t, uint32_t,
+                               uint32_t *);
+typedef uint32_t (*pump_fn)(uint32_t *);
+typedef void (*wait_fn)(uint32_t, uint32_t);
+
+/* Provided by arrange_entry.S: call the native functions past
+ * their hooked first words, with the veneer-installed GP. */
+void native_issue_real(uint32_t a0, uint32_t a1);
+void native_stop_real(uint32_t a0, uint32_t a1);
+
+static void native_issue(uint32_t a0, uint32_t a1)
+{
+    native_issue_real(a0, a1);
+}
+
+static void native_stop(uint32_t a0, uint32_t a1)
+{
+    native_stop_real(a0, a1);
+}
+
+static uint32_t cd_prepare(uint32_t file, uint32_t buf, uint32_t off,
+                           uint32_t size, uint32_t *req)
+{
+    return ((prepare_fn)(uintptr_t)NATIVE_CD_PREPARE)(file, buf, off,
+                                                      size, req);
+}
+
+static uint32_t cd_pump(uint32_t *req)
+{
+    return ((pump_fn)(uintptr_t)NATIVE_CD_PUMP)(req);
+}
+
+static void cd_wait(void)
+{
+    ((wait_fn)(uintptr_t)NATIVE_CD_WAIT)(0, 0);
+}
+
+static void mem_zero(void *dst, uint32_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    uint32_t i;
+    for (i = 0; i < n; i++) d[i] = 0;
+}
+
+static uint32_t ring_addr(unsigned ch)
+{
+    return ch ? ARRANGE_SPU_RING_R : ARRANGE_SPU_RING_L;
+}
+
+static uint32_t voice_mask(void)
+{
+    return (1u << ARRANGE_VOICE_L) | (1u << ARRANGE_VOICE_R);
+}
+
+/* ------------------------------------------------------------------ */
+/* Mode flag                                                           */
+/* ------------------------------------------------------------------ */
+
+static uint32_t sys_loaded(void)
+{
+    const volatile uint32_t *st =
+        (const volatile uint32_t *)(uintptr_t)ARRANGE_SYS_STRUCT;
+    /* SYS expansion is 0x20E8 bytes; an unloaded structure is all
+     * zero (Phase A observation R_title).  Probe spread words. */
+    return (st[0] | st[0x40] | st[0x400] | st[0x800]) != 0;
+}
+
+static uint32_t read_mode(void)
+{
+    uint32_t title = *(volatile uint32_t *)(uintptr_t)ARRANGE_TITLE_WORD;
+    uint32_t sysw = *(volatile uint32_t *)(uintptr_t)ARRANGE_SYS_WORD;
+    /* Stereo is the positive signal in both encodings (title word
+     * 1, SYS word 4); Phase A proved both mirror the same option. */
+    if (sysw == 4u || title == 1u) return MODE_NORMAL;
+    /* Both read mono: trust it only once SYS is actually loaded,
+     * matching the game's own power-on default of stereo. */
+    if (sys_loaded()) return MODE_ARRANGE;
+    return MODE_NORMAL;
+}
+
+static uint32_t pair_volume(uint32_t pair)
+{
+    uint32_t v = *(volatile uint8_t *)(uintptr_t)(
+        ARRANGE_PAIR_VOL_TABLE + pair * 2u);
+    return (v * 0x3fffu) / 127u;
+}
+
+/* ------------------------------------------------------------------ */
+/* CD window                                                           */
+/* ------------------------------------------------------------------ */
+
+static uint32_t total_slots(void)
+{
+    return (S->total_blocks + ARRANGE_SLOT_BLOCKS - 1u) /
+           ARRANGE_SLOT_BLOCKS;
+}
+
+/* Map an absolute block position to a source (file) block
+ * index.  Written without 64-bit division/modulo (the freestanding
+ * link has no libgcc helpers): the caller only ever asks for
+ * positions a bounded distance past the end, so the loop wrap is
+ * resolved by repeated subtraction. */
+static uint32_t src_index(uint64_t abs_block)
+{
+    uint64_t y;
+    if (abs_block < S->total_blocks) return (uint32_t)abs_block;
+    if (!S->loop_blocks) return S->total_blocks;
+    y = abs_block - S->total_blocks;
+    while (y >= S->loop_blocks) y -= S->loop_blocks;
+    return S->intro_blocks + (uint32_t)y;
+}
+
+static int slot_tagged(uint32_t src_slot)
+{
+    return S->tags[src_slot % ARRANGE_WINDOW_SLOTS] == src_slot + 1u;
+}
+
+/* Start an async read of `slots` slot pairs beginning at source
+ * slot src_slot into the window.  Caller clamps the geometry. */
+static void cd_start(uint32_t src_slot, uint32_t slots)
+{
+    uint32_t file_off = ARRANGE_CONTAINER_BASE +
+        S->cur_payload_offset + 2048u +
+        src_slot * (2u * ARRANGE_SLOT_BYTES);
+    uint32_t buf = ARRANGE_CACHE_BASE +
+        (src_slot % ARRANGE_WINDOW_SLOTS) * (2u * ARRANGE_SLOT_BYTES);
+    mem_zero(S->cd_req, sizeof S->cd_req);
+    cd_prepare(ARRANGE_VAB_FILE_ID, buf, file_off,
+               slots * (2u * ARRANGE_SLOT_BYTES), S->cd_req);
+    S->cd_busy = 1;
+    S->cd_src_slot = src_slot;
+    S->cd_slots = slots;
+}
+
+/* Pump the active request once (or to completion when wait_all).
+ * Returns 1 when no request is active or it has completed. */
+static int cd_service(int wait_all)
+{
+    uint32_t guard = 0;
+    if (!S->cd_busy) return 1;
+    for (;;) {
+        uint32_t st = cd_pump(S->cd_req);
+        if (st == 5u) {
+            uint32_t i;
+            for (i = 0; i < S->cd_slots; i++)
+                S->tags[(S->cd_src_slot + i) % ARRANGE_WINDOW_SLOTS] =
+                    S->cd_src_slot + i + 1u;
+            S->cd_busy = 0;
+            return 1;
+        }
+        if (!wait_all) return 0;
+        cd_wait();
+        if (++guard > 200000u) {
+            S->cd_errors++;
+            S->cd_busy = 0;
+            return 0;
+        }
+    }
+}
+
+/* Blocking fill of source slots [src_slot, src_slot+slots). */
+static int cd_fill_blocking(uint32_t src_slot, uint32_t slots)
+{
+    while (slots) {
+        uint32_t chunk = slots;
+        uint32_t room = ARRANGE_WINDOW_SLOTS -
+                        (src_slot % ARRANGE_WINDOW_SLOTS);
+        if (chunk > ARRANGE_CHUNK_SLOTS) chunk = ARRANGE_CHUNK_SLOTS;
+        if (chunk > room) chunk = room;
+        cd_start(src_slot, chunk);
+        if (!cd_service(1)) return 0;
+        src_slot += chunk;
+        slots -= chunk;
+    }
+    return 1;
+}
+
+/* Keep the window stocked ahead of the copy frontier. */
+static void filler_tick(void)
+{
+    uint32_t k;
+    if (S->cd_busy || S->playing == 0) return;
+    if (*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD) return;
+    for (k = 0; k < ARRANGE_LOOKAHEAD_SLOTS; k++) {
+        uint64_t abs_b = S->abs_copied + (k << 9);
+        uint32_t s, chunk, room, tslots;
+        if (!S->loop_blocks && abs_b >= S->total_blocks) return;
+        s = src_index(abs_b) / ARRANGE_SLOT_BLOCKS;
+        if (slot_tagged(s)) continue;
+        /* Fill from s: clamp to chunk size, window wrap and the
+         * end of the source slot range. */
+        chunk = ARRANGE_CHUNK_SLOTS;
+        room = ARRANGE_WINDOW_SLOTS - (s % ARRANGE_WINDOW_SLOTS);
+        if (chunk > room) chunk = room;
+        tslots = total_slots();
+        if (s + chunk > tslots) chunk = tslots - s;
+        /* Do not overrun slots that are already tagged. */
+        while (chunk > 0 && slot_tagged(s + chunk - 1u)) chunk--;
+        if (!chunk) continue;
+        cd_start(s, chunk);
+        return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Ring refill                                                         */
+/* ------------------------------------------------------------------ */
+
+/* Slot staging scratch in the pool, past the window and the
+ * header page: window 2 MiB + header 4 KiB, then 8 KiB here. */
+#define scratch ((uint8_t *)(uintptr_t)(ARRANGE_CACHE_BASE + \
+                                        ARRANGE_WINDOW_BYTES + 0x1000u))
+
+/* Fill one ring slot (both channels) from abs_copied.  Follows the
+ * F rule: copy only the available prefix, insert silence past the
+ * frontier, and advance the source only over available blocks. */
+static void fill_ring_slot(void)
+{
+    unsigned ch;
+    uint32_t slot = S->ring_next;
+    int underran = 0;
+    uint32_t advance = 0;
+    for (ch = 0; ch < 2; ch++) {
+        uint32_t j;
+        for (j = 0; j < ARRANGE_SLOT_BLOCKS; j++) {
+            uint64_t abs_b = S->abs_copied + j;
+            uint32_t pos = slot * ARRANGE_SLOT_BLOCKS + j;
+            uint8_t *dst = scratch + j * ARRANGE_BLOCK_BYTES;
+            int avail = 0;
+            if (S->loop_blocks || abs_b < S->total_blocks) {
+                uint32_t idx = src_index(abs_b);
+                uint32_t ss = idx / ARRANGE_SLOT_BLOCKS;
+                if (slot_tagged(ss)) {
+                    const uint8_t *blk =
+                        (const uint8_t *)(uintptr_t)(
+                            ARRANGE_CACHE_BASE +
+                            (ss % ARRANGE_WINDOW_SLOTS) *
+                                (2u * ARRANGE_SLOT_BYTES) +
+                            ch * ARRANGE_SLOT_BYTES +
+                            (idx % ARRANGE_SLOT_BLOCKS) *
+                                ARRANGE_BLOCK_BYTES);
+                    uint32_t b;
+                    for (b = 0; b < ARRANGE_BLOCK_BYTES; b++)
+                        dst[b] = blk[b];
+                    avail = 1;
+                }
+            }
+            if (!avail) {
+                uint32_t b;
+                for (b = 0; b < ARRANGE_BLOCK_BYTES; b++) dst[b] = 0;
+                underran = 1;
+            } else if (ch == 0 && advance == j) {
+                advance = j + 1u;
+            }
+            /* Whole-ring hardware loop: loop-start flag on ring
+             * block 0, end+repeat on the last ring block (F). */
+            dst[1] = (uint8_t)((pos == 0 ? 4 : 0) |
+                               (pos == ARRANGE_RING_BLOCKS - 1u ? 3 : 0));
+        }
+        asp_write(&S->spu, ring_addr(ch) + slot * ARRANGE_SLOT_BYTES,
+                  scratch, ARRANGE_SLOT_BYTES);
+    }
+    if (underran) S->underruns++;
+    S->abs_copied += advance;
+    S->ring_next = (slot + 1u) % ARRANGE_RING_SLOTS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Track start / stop                                                  */
+/* ------------------------------------------------------------------ */
+
+static void hard_stop(void)
+{
+    /* Never abandon a CD transfer mid-flight: the native queue
+     * shares the CD state machine. */
+    if (S->cd_busy) cd_service(1);
+    if (S->spu_ready) {
+        asp_key_off(&S->spu, voice_mask());
+        asp_irq_ack(&S->spu);
+    }
+    S->playing = 0;
+    S->cur_pair = -1;
+    S->cur_payload = -1;
+    S->cd_busy = 0;
+}
+
+static void start_fade(void)
+{
+    if (S->playing == 1) {
+        S->playing = 2;
+        S->fade_left = ARRANGE_FADE_TICKS;
+    } else if (S->playing == 0) {
+        /* nothing to fade */
+    }
+}
+
+static int start_track(int32_t payload, int32_t pair)
+{
+    const struct arrange_track_cfg *cfg = &arrange_tracks[payload];
+    /* Drain any in-flight filler request before reusing the
+     * request struct. */
+    if (S->cd_busy) cd_service(1);
+    uint32_t hdr_off = ARRANGE_CONTAINER_BASE +
+                       cfg->offset_sectors * 2048u;
+    const uint32_t *hdr = (const uint32_t *)(uintptr_t)ARRANGE_HDRBUF;
+    uint32_t i, head;
+
+    /* Read and validate the RAS2 header sector through the same
+     * native queue the payload data uses. */
+    mem_zero(S->cd_req, sizeof S->cd_req);
+    cd_prepare(ARRANGE_VAB_FILE_ID, ARRANGE_HDRBUF, hdr_off, 2048u,
+               S->cd_req);
+    S->cd_busy = 1;
+    S->cd_slots = 0;
+    if (!cd_service(1)) { S->cd_errors++; return 0; }
+    if (hdr[0] != 0x32534152u /* 'RAS2' */ || hdr[1] != 44100u ||
+        hdr[9] != ARRANGE_SLOT_BLOCKS ||
+        hdr[10] != cfg->file_sectors) {
+        S->cd_errors++;
+        return 0;
+    }
+    S->total_blocks = hdr[5];
+    S->intro_blocks = hdr[3];
+    /* The F encoder marks one-shot tracks with a one-block
+     * "loop" over the final block; treat that as non-looping so
+     * the track ends instead of droning on its last block.  All
+     * genuine loops in the set are tens of thousands of blocks. */
+    S->loop_blocks = hdr[4] > 1u ? hdr[4] : 0u;
+    S->pitch = hdr[2];
+    S->cur_payload_offset = cfg->offset_sectors * 2048u;
+    S->cur_pair = pair;
+    S->cur_payload = payload;
+    S->vol = pair_volume((uint32_t)pair);
+    S->abs_copied = 0;
+    S->abs_played = 0;
+    S->ring_next = 0;
+    S->ticks_since_irq = 0;
+    for (i = 0; i < ARRANGE_WINDOW_SLOTS; i++) S->tags[i] = 0;
+
+    /* Head fill: HEAD_SLOTS slot pairs or the whole track. */
+    head = total_slots();
+    if (head > ARRANGE_HEAD_SLOTS) head = ARRANGE_HEAD_SLOTS;
+    if (!cd_fill_blocking(0, head)) { S->cd_errors++; return 0; }
+
+    if (!S->spu_ready) {
+        asp_init(&S->spu);
+        /* Silence both rings once, from a zeroed scratch page. */
+        mem_zero(scratch, ARRANGE_SLOT_BYTES);
+        for (i = 0; i < ARRANGE_RING_BLOCKS * ARRANGE_BLOCK_BYTES /
+                            ARRANGE_SLOT_BYTES;
+             i++) {
+            asp_write(&S->spu, ARRANGE_SPU_RING_L + i * ARRANGE_SLOT_BYTES,
+                      scratch, ARRANGE_SLOT_BYTES);
+            asp_write(&S->spu, ARRANGE_SPU_RING_R + i * ARRANGE_SLOT_BYTES,
+                      scratch, ARRANGE_SLOT_BYTES);
+        }
+        S->spu_ready = 1;
+    } else {
+        asp_key_off(&S->spu, voice_mask());
+    }
+    asp_clear_masks(&S->spu, voice_mask());
+    asp_voice_setup(&S->spu, ARRANGE_VOICE_L, ARRANGE_SPU_RING_L,
+                    (uint16_t)S->pitch, (uint16_t)S->vol,
+                    (uint16_t)S->vol);
+    asp_voice_setup(&S->spu, ARRANGE_VOICE_R, ARRANGE_SPU_RING_R,
+                    (uint16_t)S->pitch, (uint16_t)S->vol,
+                    (uint16_t)S->vol);
+    for (i = 0; i < ARRANGE_RING_SLOTS; i++) fill_ring_slot();
+    asp_key_on(&S->spu, voice_mask());
+    asp_irq_arm(&S->spu,
+                ARRANGE_SPU_RING_L + ARRANGE_SLOT_BYTES);
+    S->playing = 1;
+    S->starts++;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Hooks                                                               */
+/* ------------------------------------------------------------------ */
+
+uint32_t arrange_on_issue(uint32_t a0, uint32_t a1)
+{
+    uint32_t pair;
+    int32_t payload;
+    if ((a0 & 0xff00u) != 0xff00u) return 1; /* SE path: native */
+    pair = a0 & 0xffu;
+    if (pair >= ARRANGE_PAIR_COUNT) return 1;
+    S->mode = read_mode();
+    payload = arrange_pair_payload[pair];
+    if (S->mode == MODE_ARRANGE && payload >= 0) {
+        /* If this pair is somehow playing natively (mode was
+         * normal when it was issued), stop it natively first. */
+        if (S->native_pair == (int32_t)pair) {
+            native_stop(pair, a1);
+            S->native_pair = -1;
+        }
+        if (S->playing) {
+            /* Fade the current stream, then start the new one. */
+            S->pending_payload = payload;
+            S->pending_pair = (int32_t)pair;
+            start_fade();
+        } else {
+            start_track(payload, (int32_t)pair);
+        }
+        return 0;
+    }
+    /* Native path: any live stream fades out. */
+    if (S->playing) {
+        S->pending_payload = -1;
+        start_fade();
+    }
+    S->native_pair = (int32_t)pair;
+    return 1;
+}
+
+uint32_t arrange_on_stop(uint32_t a0, uint32_t a1)
+{
+    uint32_t pair = a0 & 0xffu;
+    (void)a1;
+    if (S->playing && (int32_t)pair == S->cur_pair) {
+        S->pending_payload = -1;
+        start_fade();
+        return 0;
+    }
+    if ((int32_t)pair == S->native_pair) S->native_pair = -1;
+    return 1;
+}
+
+void arrange_on_driver_init(void)
+{
+    hard_stop();
+    S->native_pair = -1;
+}
+
+void arrange_tick(void)
+{
+    uint32_t mode;
+    if (S->magic != MAGIC) return;
+    mode = read_mode();
+    if (mode != S->mode) {
+        S->mode = mode;
+        if (mode == MODE_NORMAL && S->playing) {
+            /* Toggle to normal mid-stream: fade out, then let the
+             * native BGM for this pair take over (the F "re-request
+             * on toggle" behaviour). */
+            S->pending_payload = -2; /* sentinel: native re-issue */
+            S->pending_pair = S->cur_pair;
+            start_fade();
+        } else if (mode == MODE_ARRANGE && !S->playing &&
+                   S->native_pair >= 0 &&
+                   arrange_pair_payload[S->native_pair] >= 0) {
+            int32_t pair = S->native_pair;
+            S->native_pair = -1;
+            native_stop((uint32_t)pair,
+                        *(volatile uint32_t *)(uintptr_t)0x80115EECu);
+            start_track(arrange_pair_payload[pair], pair);
+        }
+    }
+    if (S->cd_busy) cd_service(0);
+
+    if (S->playing == 2) {
+        /* Fade out over ARRANGE_FADE_TICKS ticks. */
+        if (S->fade_left) S->fade_left--;
+        {
+            uint32_t v = (S->vol * S->fade_left) / ARRANGE_FADE_TICKS;
+            asp_voice_volume(&S->spu, ARRANGE_VOICE_L, (uint16_t)v,
+                             (uint16_t)v);
+            asp_voice_volume(&S->spu, ARRANGE_VOICE_R, (uint16_t)v,
+                             (uint16_t)v);
+        }
+        if (!S->fade_left) {
+            int32_t pend = S->pending_payload;
+            int32_t pend_pair = S->pending_pair;
+            S->pending_payload = -1;
+            hard_stop();
+            if (pend >= 0) {
+                start_track(pend, pend_pair);
+            } else if (pend == -2 && pend_pair >= 0) {
+                S->native_pair = pend_pair;
+                native_issue(0xff00u | (uint32_t)pend_pair,
+                             *(volatile uint32_t *)(uintptr_t)0x80115EECu);
+            }
+        }
+        return;
+    }
+    if (S->playing != 1) return;
+
+    /* Ring refill on slot consumption (SPU IRQ at the next slot
+     * boundary), with a tick-count fallback for a missed flag. */
+    if (asp_irq_pending(&S->spu)) {
+        asp_irq_ack(&S->spu);
+        S->ticks_since_irq = 0;
+        S->abs_played += ARRANGE_SLOT_BLOCKS;
+        fill_ring_slot();
+        asp_irq_arm(&S->spu, ARRANGE_SPU_RING_L +
+                                 ((S->ring_next + 1u) %
+                                  ARRANGE_RING_SLOTS) *
+                                     ARRANGE_SLOT_BYTES);
+    } else if (++S->ticks_since_irq > 40u) {
+        S->irq_missed++;
+        S->ticks_since_irq = 0;
+        S->abs_played += ARRANGE_SLOT_BLOCKS;
+        fill_ring_slot();
+        asp_irq_arm(&S->spu, ARRANGE_SPU_RING_L +
+                                 ((S->ring_next + 1u) %
+                                  ARRANGE_RING_SLOTS) *
+                                     ARRANGE_SLOT_BYTES);
+    }
+    /* Non-looping track end. */
+    if (!S->loop_blocks && S->abs_played >= S->total_blocks) {
+        hard_stop();
+        return;
+    }
+    filler_tick();
+}
+
+uint32_t arrange_init(void)
+{
+    mem_zero(S, sizeof *S);
+    S->magic = MAGIC;
+    S->mode = MODE_NORMAL;
+    S->cur_pair = -1;
+    S->cur_payload = -1;
+    S->native_pair = -1;
+    S->pending_payload = -1;
+    return 1;
+}
