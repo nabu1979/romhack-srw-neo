@@ -45,6 +45,15 @@ def _jal(target):
     return 0x0C000000 | ((target >> 2) & 0x3FFFFFF)
 
 
+def _j(target):
+    # Entry hooks are patched with a plain jump, not jal: a jal
+    # would overwrite the caller's $ra with entry+4, and its delay
+    # slot executes the original entry+4 word (for issue/stop the
+    # prologue's stack adjustment).  The veneers in
+    # driver/arrange/arrange_entry.S are written for this scheme.
+    return 0x08000000 | ((target >> 2) & 0x3FFFFFF)
+
+
 def _boot_word(target_bytes, address):
     off = address - 0x80030000 + 2048
     need(0 <= off <= len(target_bytes) - 4, 'BOOT patch site in range')
@@ -147,10 +156,10 @@ def generate_stage3(original, target, map_bytes, music_profile,
     # --- stage-3 BOOT patches, before-words verified here ---
     sym = arep['symbols']
     stage3_patches = [
-        (ISSUE_ADDR, DISPLACED_LW, _jal(int(sym['arrange_hook_issue'], 16))),
-        (STOP_ADDR, DISPLACED_LW, _jal(int(sym['arrange_hook_stop'], 16))),
+        (ISSUE_ADDR, DISPLACED_LW, _j(int(sym['arrange_hook_issue'], 16))),
+        (STOP_ADDR, DISPLACED_LW, _j(int(sym['arrange_hook_stop'], 16))),
         (DRIVER_INIT_ADDR, JAL_DRIVER_INIT_OLD,
-         _jal(int(sym['arrange_hook_driver_init'], 16))),
+         _j(int(sym['arrange_hook_driver_init'], 16))),
         (LABEL_MONO_ADDR, LABEL_MONO_BEFORE, LABEL_ARRANGE_AFTER),
         (LABEL_STEREO_ADDR, LABEL_STEREO_BEFORE, LABEL_NORMAL_AFTER),
         (STEREO_SETTER_ADDR, STEREO_BEFORE, STEREO_AFTER),
