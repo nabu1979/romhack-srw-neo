@@ -4,9 +4,12 @@ import new_media as n
 import new_bgm_media as bgm
 import battle_panel_palette as panel
 
-def prepare(*args,**kwargs):
- report,pairs=bgm.prepare(*args,**kwargs)
- pairs=dict(pairs);track1=args[0]
+def add_panel_patches(track1,pairs):
+ """Compose the exact battle-panel sector patches onto an existing plan.
+
+ Returns (proof, changed_lbas) and a new pairs dict; the input is not mutated.
+ """
+ pairs=dict(pairs)
  with n.regular(track1)as f:
   stable=n.fingerprint(f);entries=n.inventory(f);r=entries[panel.NAME]
   source=n.readfile(f,r);target,proof=panel.build(source)
@@ -28,6 +31,11 @@ def prepare(*args,**kwargs):
   rebuilt=b''.join((pairs[l][1]if l in pairs else n.sector(f,l))[24:2072]
       for l in range(r['lba'],r['lba']+(r['size']+2047)//2048))[:r['size']]
   n.need(rebuilt==target and n.fingerprint(f)==stable,'virtual complete archive reread and source stability')
+ return proof,changed,pairs
+
+def prepare(*args,**kwargs):
+ report,pairs=bgm.prepare(*args,**kwargs)
+ proof,changed,pairs=add_panel_patches(args[0],pairs)
  return dict(schema='srw-new-battle-panel-and-unique-id-media-v1',base_plan=report,
     panel=proof,panel_sectors=changed,preserved_except_base_and_panel=True,
     changed_sectors=[dict(lba=l,before_sha256=n.sha(a),after_sha256=n.sha(b))for l,(a,b)in sorted(pairs.items())],

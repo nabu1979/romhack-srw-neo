@@ -171,8 +171,11 @@ def prepare(track1, track2, wrapper, core, target, expected_artifact_hashes, sca
         need(sha(t)==TARGET_SHA,'reviewed MEM8 target only')
     else:
         from bgm_target_contract import SCHEMA as MUSIC_TARGET_SCHEMA
+        from window_frame_target_original import SCHEMA as WINDOW_ORIGINAL_TARGET_SCHEMA
         if target_profile.get('schema')==MUSIC_TARGET_SCHEMA:
             from bgm_target_contract import validate as validate_target
+        elif target_profile.get('schema')==WINDOW_ORIGINAL_TARGET_SCHEMA:
+            from window_frame_target_original import validate as validate_target
         else:
             from window_frame_target import validate as validate_target
         validate_target(t,target_profile)
