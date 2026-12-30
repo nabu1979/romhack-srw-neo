@@ -35,8 +35,28 @@ DISPLACED_LW = 0x8F825B68            # lw $v0, 0x5b68($gp)
 JAL_DRIVER_INIT_OLD = 0x0C000000 | ((0x800432E0 >> 2) & 0x3FFFFFF)
 LABEL_MONO_BEFORE = 0xDAD8BDD1
 LABEL_STEREO_BEFORE = 0x99DBB5A8
-LABEL_ARRANGE_AFTER = 0xA7E2DB91     # bytes 91 DB E2 A7
-LABEL_NORMAL_AFTER = 0xDACDE6BD      # bytes BD E6 CD DA
+# Glyph codes verified live on the v5 candidate (popup probes):
+# 0xDF is ン (the earlier JIS-order derivation put ン at 0xE2, but
+# 0xE2 renders the iteration mark), and 0x11 is the long-vowel mark
+# ー (found in the name/weapon tables, e.g. ビーム = C2 11 CF, and
+# confirmed rendering as a horizontal bar in the popup).
+LABEL_ARRANGE_AFTER = 0xA7DFDB91     # bytes 91 DB DF A7 (アレンジ)
+LABEL_NORMAL_AFTER = 0xDACD11BD      # bytes BD 11 CD DA (ノーマル)
+# The two-choice popup reads its item texts from plain 0xFF-
+# terminated string tables, not from the label records: one table
+# at 0x80074D37 (title options) and an identical duplicate at
+# 0x800A1C23.  Each entry is 4 glyph bytes + 0xFF.  The mono entry
+# starts mid-word, so it is patched as two overlapping aligned
+# words that preserve the neighbouring bytes; the stereo entry is
+# word-aligned.  (addr, before, after) per word:
+POPUP_PATCHES = [
+    (0x80074D34, 0xD1FFFF00, 0x91FFFF00),
+    (0x80074D38, 0xFFDAD8BD, 0xFFA7DFDB),
+    (0x80074D3C, LABEL_STEREO_BEFORE, LABEL_NORMAL_AFTER),
+    (0x800A1C20, 0xD1FFCFF3, 0x91FFCFF3),
+    (0x800A1C24, 0xFFDAD8BD, 0xFFA7DFDB),
+    (0x800A1C28, LABEL_STEREO_BEFORE, LABEL_NORMAL_AFTER),
+]
 STEREO_BEFORE = 0x34020001           # ori $v0, $zero, 1
 STEREO_AFTER = 0x34020000            # ori $v0, $zero, 0
 
@@ -119,6 +139,18 @@ def generate_stage3(original, target, map_bytes, music_profile,
         Path(zig), Path(arrange_work), arrange_base,
         audio_dir / 'tracks.json', audio_dir / 'pair_map.json',
         tick=build_tick)
+    if tick:
+        # The trampoline's displaced instruction (template word 15)
+        # must reproduce the hooked entry word exactly.  A decimal /
+        # hex mixup in the caller's asm string (e.g. -48 for -0x48)
+        # silently shifts $sp and corrupts the caller's stack, so
+        # verify the assembled word against the entry word here.
+        tick_off = int(arep['symbols']['arrange_hook_tick'], 16) \
+            - arrange_base
+        displaced = struct.unpack_from('<I', blob, tick_off + 60)[0]
+        need(displaced == tick[1],
+             'tick trampoline displaced word 0x%08x != entry word '
+             '0x%08x' % (displaced, tick[1]))
     extension.extend(blob)
     extension.extend(bytes((-len(extension)) % 16))
     arrange_init = int(arep['symbols']['arrange_init'], 16)
@@ -164,6 +196,7 @@ def generate_stage3(original, target, map_bytes, music_profile,
         (LABEL_STEREO_ADDR, LABEL_STEREO_BEFORE, LABEL_NORMAL_AFTER),
         (STEREO_SETTER_ADDR, STEREO_BEFORE, STEREO_AFTER),
     ]
+    stage3_patches += POPUP_PATCHES
     for address, before, _after in stage3_patches:
         need(_boot_word(target, address) == before,
              'stage-3 patch preimage at 0x%08x' % address)
@@ -173,7 +206,7 @@ def generate_stage3(original, target, map_bytes, music_profile,
         need(_boot_word(target, tick_addr) == tick_before,
              'tick patch preimage')
         patches.append((tick_addr, tick_before,
-                        _jal(int(sym['arrange_hook_tick'], 16))))
+                        _j(int(sym['arrange_hook_tick'], 16))))
 
     contract = loader.make_contract(
         target, loader.sha(target), image, patches, layout.CODE,
