@@ -176,22 +176,17 @@ static int cd_service(int wait_all)
     }
 }
 
-/* Blocking fill of source slots [src_slot, src_slot+slots). */
-static int cd_fill_blocking(uint32_t src_slot, uint32_t slots)
-{
-    while (slots) {
-        uint32_t chunk = slots;
-        uint32_t room = ARRANGE_WINDOW_SLOTS -
-                        (src_slot % ARRANGE_WINDOW_SLOTS);
-        if (chunk > ARRANGE_CHUNK_SLOTS) chunk = ARRANGE_CHUNK_SLOTS;
-        if (chunk > room) chunk = room;
-        cd_start(src_slot, chunk);
-        if (!cd_service(1)) return 0;
-        src_slot += chunk;
-        slots -= chunk;
-    }
-    return 1;
-}
+/* NOTE: there is deliberately no blocking fill.  The native CD
+ * pump's completion deadlines run on the game's frame counter
+ * (0x8005B85C, folded into the timer read by the state-4 poll
+ * 0x8004E5FC), and that counter only advances while the caller's
+ * main loop keeps iterating.  Spinning on cd_service(1) from the
+ * issue-hook context therefore starves the very timebase the pump
+ * waits on: live-observed on the v8 candidate, a 64-sector fill
+ * sat in pump state 4 forever with the frame counter frozen,
+ * while 2-sector header reads slipped through on stale deadlines.
+ * All CD work below is staged across arrange_tick calls instead,
+ * where the main loop (and the counter) keeps running. */
 
 /* Keep the window stocked ahead of the copy frontier. */
 static void filler_tick(void)
@@ -289,9 +284,15 @@ static void fill_ring_slot(void)
 
 static void hard_stop(void)
 {
-    /* Never abandon a CD transfer mid-flight: the native queue
-     * shares the CD state machine. */
-    if (S->cd_busy) cd_service(1);
+    /* An in-flight CD read is NOT drained here: spinning would
+     * starve the pump's timebase (see the note at cd_service).
+     * A driver (re)init means the native side is taking the CD
+     * subsystem over, so the request is abandoned outright: the
+     * transfer may still land in the window, which is harmless
+     * (slot tags are only set by cd_service on completion, and
+     * the next start clears them all). */
+    S->start_stage = 0;
+    S->cd_busy = 0;
     if (S->spu_ready) {
         asp_key_off(&S->spu, voice_mask());
         asp_irq_ack(&S->spu);
@@ -299,7 +300,6 @@ static void hard_stop(void)
     S->playing = 0;
     S->cur_pair = -1;
     S->cur_payload = -1;
-    S->cd_busy = 0;
 }
 
 static void start_fade(void)
@@ -312,53 +312,23 @@ static void start_fade(void)
     }
 }
 
-static int start_track(int32_t payload, int32_t pair)
+/* Queue an asynchronous track start.  The start proceeds across
+ * arrange_tick calls: wait for the CD queue to idle, read and
+ * validate the RAS2 header, fill the head of the window, then set
+ * up the SPU and key on (finish_start).  Nothing here blocks. */
+static void begin_start(int32_t payload, int32_t pair)
 {
-    const struct arrange_track_cfg *cfg = &arrange_tracks[payload];
-    /* Drain any in-flight filler request before reusing the
-     * request struct. */
-    if (S->cd_busy) cd_service(1);
-    uint32_t hdr_off = ARRANGE_CONTAINER_BASE +
-                       cfg->offset_sectors * 2048u;
-    const uint32_t *hdr = (const uint32_t *)(uintptr_t)ARRANGE_HDRBUF;
-    uint32_t i, head;
+    S->start_payload = payload;
+    S->start_pair = pair;
+    S->start_ticks = 0;
+    S->start_stage = 3; /* wait for CD idle */
+}
 
-    /* Read and validate the RAS2 header sector through the same
-     * native queue the payload data uses. */
-    mem_zero(S->cd_req, sizeof S->cd_req);
-    cd_prepare(ARRANGE_VAB_FILE_ID, ARRANGE_HDRBUF, hdr_off, 2048u,
-               S->cd_req);
-    S->cd_busy = 1;
-    S->cd_slots = 0;
-    if (!cd_service(1)) { S->cd_errors++; return 0; }
-    if (hdr[0] != 0x32534152u /* 'RAS2' */ || hdr[1] != 44100u ||
-        hdr[9] != ARRANGE_SLOT_BLOCKS ||
-        hdr[10] != cfg->file_sectors) {
-        S->cd_errors++;
-        return 0;
-    }
-    S->total_blocks = hdr[5];
-    S->intro_blocks = hdr[3];
-    /* The F encoder marks one-shot tracks with a one-block
-     * "loop" over the final block; treat that as non-looping so
-     * the track ends instead of droning on its last block.  All
-     * genuine loops in the set are tens of thousands of blocks. */
-    S->loop_blocks = hdr[4] > 1u ? hdr[4] : 0u;
-    S->pitch = hdr[2];
-    S->cur_payload_offset = cfg->offset_sectors * 2048u;
-    S->cur_pair = pair;
-    S->cur_payload = payload;
-    S->vol = pair_volume((uint32_t)pair);
-    S->abs_copied = 0;
-    S->abs_played = 0;
-    S->ring_next = 0;
-    S->ticks_since_irq = 0;
-    for (i = 0; i < ARRANGE_WINDOW_SLOTS; i++) S->tags[i] = 0;
-
-    /* Head fill: HEAD_SLOTS slot pairs or the whole track. */
-    head = total_slots();
-    if (head > ARRANGE_HEAD_SLOTS) head = ARRANGE_HEAD_SLOTS;
-    if (!cd_fill_blocking(0, head)) { S->cd_errors++; return 0; }
+/* SPU setup + first ring fill + key-on, run from the tick once
+ * the head fill has landed. */
+static void finish_start(void)
+{
+    uint32_t i;
 
     if (!S->spu_ready) {
         asp_init(&S->spu);
@@ -389,7 +359,121 @@ static int start_track(int32_t payload, int32_t pair)
                 ARRANGE_SPU_RING_L + ARRANGE_SLOT_BYTES);
     S->playing = 1;
     S->starts++;
-    return 1;
+}
+
+/* Advance the pending track start by one step.  Called from the
+ * tick after the per-tick CD pump, so a stage whose read has
+ * completed (cd_busy cleared by cd_service) moves on here.  A
+ * stage that makes no progress for ARRANGE_START_TICK_LIMIT ticks
+ * is abandoned with a cd_errors bump rather than waited on
+ * forever. */
+#define ARRANGE_START_TICK_LIMIT 600u
+
+static void start_service(void)
+{
+    const struct arrange_track_cfg *cfg;
+    const uint32_t *hdr = (const uint32_t *)(uintptr_t)ARRANGE_HDRBUF;
+    uint32_t chunk, room;
+
+    if (S->start_stage == 0) return;
+    if (S->cd_busy) {
+        if (++S->start_ticks > ARRANGE_START_TICK_LIMIT) {
+            S->cd_errors++;
+            S->cd_busy = 0;
+            S->start_stage = 0;
+        }
+        return;
+    }
+    /* start_ticks is NOT reset here: stage 3 uses it as its
+     * FS-idle run counter.  Each stage transition resets it. */
+    cfg = &arrange_tracks[S->start_payload];
+
+    if (S->start_stage == 3) {
+        /* Wait until the native file system has been idle for a
+         * run of consecutive ticks before touching the CD queue.
+         * The CD sequencer is shared: live-observed on the v9
+         * candidate, a header read issued while the sound test
+         * was still loading the selected pair's VAB wedged the
+         * native side's own load path (its completion signal was
+         * consumed by the interleaved request), freezing the
+         * game.  The native load for an issued pair starts before
+         * the issue reaches this resident, so waiting for a
+         * sustained FS idle serialises the two users. */
+        if (*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD) {
+            S->start_ticks = 0;
+            return;
+        }
+        if (++S->start_ticks < 20u) return;
+        S->start_ticks = 0;
+        /* CD idle: issue the RAS2 header read. */
+        uint32_t hdr_off = ARRANGE_CONTAINER_BASE +
+                           cfg->offset_sectors * 2048u;
+        mem_zero(S->cd_req, sizeof S->cd_req);
+        cd_prepare(ARRANGE_VAB_FILE_ID, ARRANGE_HDRBUF, hdr_off,
+                   2048u, S->cd_req);
+        S->cd_busy = 1;
+        S->cd_slots = 0;
+        S->start_stage = 1;
+        return;
+    }
+
+    if (S->start_stage == 1) {
+        /* Header read completed: validate and set up the track. */
+        uint32_t i, head;
+        if (hdr[0] != 0x32534152u /* 'RAS2' */ || hdr[1] != 44100u ||
+            hdr[9] != ARRANGE_SLOT_BLOCKS ||
+            hdr[10] != cfg->file_sectors) {
+            S->cd_errors++;
+            S->start_stage = 0;
+            return;
+        }
+        S->total_blocks = hdr[5];
+        S->intro_blocks = hdr[3];
+        /* The F encoder marks one-shot tracks with a one-block
+         * "loop" over the final block; treat that as non-looping
+         * so the track ends instead of droning on its last block.
+         * All genuine loops in the set are tens of thousands of
+         * blocks. */
+        S->loop_blocks = hdr[4] > 1u ? hdr[4] : 0u;
+        S->pitch = hdr[2];
+        S->cur_payload_offset = cfg->offset_sectors * 2048u;
+        S->cur_pair = S->start_pair;
+        S->cur_payload = S->start_payload;
+        S->vol = pair_volume((uint32_t)S->start_pair);
+        S->abs_copied = 0;
+        S->abs_played = 0;
+        S->ring_next = 0;
+        S->ticks_since_irq = 0;
+        for (i = 0; i < ARRANGE_WINDOW_SLOTS; i++) S->tags[i] = 0;
+        head = total_slots();
+        if (head > ARRANGE_HEAD_SLOTS) head = ARRANGE_HEAD_SLOTS;
+        S->start_head = head;
+        S->start_next = 0;
+        S->start_stage = 2;
+        /* fall through to issue the first head chunk */
+    }
+
+    if (S->start_stage == 2) {
+        if (S->start_next >= S->start_head) {
+            S->start_stage = 0;
+            finish_start();
+            return;
+        }
+        /* Same shared-sequencer rule as the header stage: do not
+         * start a chunk while the native FS is active. */
+        if (*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD)
+            return;
+        chunk = S->start_head - S->start_next;
+        room = ARRANGE_WINDOW_SLOTS -
+               (S->start_next % ARRANGE_WINDOW_SLOTS);
+        if (chunk > ARRANGE_CHUNK_SLOTS) chunk = ARRANGE_CHUNK_SLOTS;
+        if (chunk > room) chunk = room;
+        /* cd_start reads the payload offset from the state, which
+         * the header stage has just set. */
+        S->start_ticks = 0;
+        cd_start(S->start_next, chunk);
+        S->start_next += chunk;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -418,7 +502,7 @@ uint32_t arrange_on_issue(uint32_t a0, uint32_t a1)
             S->pending_pair = (int32_t)pair;
             start_fade();
         } else {
-            start_track(payload, (int32_t)pair);
+            begin_start(payload, (int32_t)pair);
         }
         return 0;
     }
@@ -435,6 +519,10 @@ uint32_t arrange_on_stop(uint32_t a0, uint32_t a1)
 {
     uint32_t pair = a0 & 0xffu;
     (void)a1;
+    /* A stop for a track that is still starting cancels the
+     * pending start. */
+    if (S->start_stage != 0 && (int32_t)pair == S->start_pair)
+        S->start_stage = 0;
     if (S->playing && (int32_t)pair == S->cur_pair) {
         S->pending_payload = -1;
         start_fade();
@@ -471,10 +559,11 @@ void arrange_tick(void)
             S->native_pair = -1;
             native_stop((uint32_t)pair,
                         *(volatile uint32_t *)(uintptr_t)0x80115EECu);
-            start_track(arrange_pair_payload[pair], pair);
+            begin_start(arrange_pair_payload[pair], pair);
         }
     }
     if (S->cd_busy) cd_service(0);
+    start_service();
 
     if (S->playing == 2) {
         /* Fade out over ARRANGE_FADE_TICKS ticks. */
@@ -492,7 +581,7 @@ void arrange_tick(void)
             S->pending_payload = -1;
             hard_stop();
             if (pend >= 0) {
-                start_track(pend, pend_pair);
+                begin_start(pend, pend_pair);
             } else if (pend == -2 && pend_pair >= 0) {
                 S->native_pair = pend_pair;
                 native_issue(0xff00u | (uint32_t)pend_pair,

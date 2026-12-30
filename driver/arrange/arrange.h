@@ -100,6 +100,16 @@ struct arrange_state {
     uint32_t cd_errors;
     uint32_t starts;
     uint32_t irq_missed;
+    /* Async track-start state machine (driven from the tick; the
+     * issue context must never spin on the CD queue — see
+     * begin_start in arrange.c). */
+    int32_t start_stage;   /* 0 idle, 1 header in flight,
+                              2 head fill in flight, 3 wait for CD idle */
+    int32_t start_payload;
+    int32_t start_pair;
+    uint32_t start_next;   /* next source slot of the head fill */
+    uint32_t start_head;   /* head fill length in slots */
+    uint32_t start_ticks;  /* ticks spent in the current stage */
 };
 
 _Static_assert(sizeof(struct arrange_state) <= 0x460,
