@@ -79,12 +79,20 @@ static uint32_t read_mode(void)
 {
     uint32_t title = *(volatile uint32_t *)(uintptr_t)ARRANGE_TITLE_WORD;
     uint32_t sysw = *(volatile uint32_t *)(uintptr_t)ARRANGE_SYS_WORD;
-    /* Stereo is the positive signal in both encodings (title word
-     * 1, SYS word 4); Phase A proved both mirror the same option. */
-    if (sysw == 4u || title == 1u) return MODE_NORMAL;
-    /* Both read mono: trust it only once SYS is actually loaded,
-     * matching the game's own power-on default of stereo. */
-    if (sys_loaded()) return MODE_ARRANGE;
+    /* The two words are NOT written together (live-verified on the
+     * v6 candidate): the title options screen writes only the title
+     * word (mono 0 / stereo 1) and never commits it to the SYS
+     * structure; the SYS word (mono 0 / stereo 4) changes only via
+     * the in-game system screen or a SYS save/load cycle, and the
+     * game's own driver mono flag likewise ignores the title word
+     * until a SYS reload.  For this feature the option the user
+     * last set must win, so arrange engages when EITHER word reads
+     * mono.  The sys_loaded() guard keeps the power-on window
+     * (both words still zeroed, SYS not yet expanded) at NORMAL,
+     * matching the game's power-on default of stereo; the only
+     * pairs issued in that window (logo/title) have no payload. */
+    if (!sys_loaded()) return MODE_NORMAL;
+    if (title == 0u || sysw == 0u) return MODE_ARRANGE;
     return MODE_NORMAL;
 }
 
