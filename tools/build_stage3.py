@@ -60,7 +60,13 @@ def build(original_path, map_path, f_effect_path, seq_path, vab_path,
         tick=tick)
     generated = wrapper_generate(contract)
     need(set(generated) >= {'exe'}, 'wrapper generated')
-    combined_vab = vab + container
+    # Pad the VAB to a 2048-byte boundary before appending the
+    # payload container: the native CD prepare lands reads at
+    # buf + (file_offset & 0x7FF), so the container base must be
+    # sector-aligned (see build_stage3_candidate.generate_stage3,
+    # which derives the same boundary for ARRANGE_CONTAINER_BASE).
+    vab_padding = (-len(vab)) % 2048
+    combined_vab = vab + bytes(vab_padding) + container
     blobs = {'NEWBOOT.EXE': generated['exe'], 'NEWCORE.BIN': image,
              'SLPS_005.50': target, 'BGM_SEQ.BIN': seq,
              'BGM_VAB.BIN': combined_vab}
@@ -78,8 +84,9 @@ def build(original_path, map_path, f_effect_path, seq_path, vab_path,
         window_profile=window_profile, loader_contract=contract,
         layout=layout,
         vab_split=dict(original_vab_bytes=len(vab),
+                       padding_bytes=vab_padding,
                        container_bytes=len(container),
-                       container_base_in_file=len(vab)),
+                       container_base_in_file=len(vab) + vab_padding),
         artifacts={name: dict(bytes=len(data), sha256=sha(data))
                    for name, data in blobs.items()},
         limits=['Expanded RAM base composed from original media; '

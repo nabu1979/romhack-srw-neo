@@ -135,10 +135,19 @@ def generate_stage3(original, target, map_bytes, music_profile,
     if tick:
         # tick: (hook_addr, before_word, displaced_asm, resume_addr)
         build_tick = (tick[0], tick[2], tick[3])
+    # The payload container must start at a 2048-byte boundary
+    # inside BGM_VAB.BIN: the native CD prepare (0x80032C08) lands
+    # a read at buf + (file_offset & 0x7FF), so an unaligned base
+    # (the original VAB is 7,950,576 bytes, offset 240 into its
+    # last sector) shifts every payload read by that many bytes in
+    # the destination buffer and the RAS2 header check fails.
+    # build_stage3.py pads the combined VAB to this same boundary.
+    vab_len = music_profile['files']['BGM_VAB.BIN']['bytes']
+    container_base = (vab_len + 2047) & ~2047
     blob, arep = arrange_build.build(
         Path(zig), Path(arrange_work), arrange_base,
         audio_dir / 'tracks.json', audio_dir / 'pair_map.json',
-        tick=build_tick)
+        container_base=container_base, tick=build_tick)
     if tick:
         # The trampoline's displaced instruction (template word 15)
         # must reproduce the hooked entry word exactly.  A decimal /
@@ -226,6 +235,7 @@ def generate_stage3(original, target, map_bytes, music_profile,
                         extension_used_bytes=meta['extension_used_bytes']),
         arrange=dict(base=hex(arrange_base), blob_bytes=len(blob),
                      blob_sha256=arep['blob_sha256'],
+                     container_base=container_base,
                      symbols=arep['symbols'],
                      tick_hook=(hex(tick[0]) if tick else None),
                      tick_stubbed=tick is None),
