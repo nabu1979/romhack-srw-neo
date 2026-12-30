@@ -61,7 +61,8 @@ def build(track1, track2, artifacts, output):
          'combined VAB artifact identity')
     split = build_doc['vab_split']
     need(len(combined) == split['original_vab_bytes'] +
-         split['container_bytes'], 'combined VAB length')
+         split.get('padding_bytes', 0) + split['container_bytes'],
+         'combined VAB length')
     report, pairs = base_media.plan(track1, track2, artifacts, build_doc)
 
     src = Path(track1).read_bytes()
