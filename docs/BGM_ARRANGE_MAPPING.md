@@ -35,7 +35,7 @@
 | 11 | 勇者ライディーン | 勇者ライディーン |  | 第3次α | 勇者ライディーン | PS2。候補としてIMPACT／MXの「神と悪魔」（同作品の挿入歌、戦闘向けアレンジ）もある。音源受領済み（2026-12-30、FLAC 44.1kHzステレオ 125.8秒、`agent-work/bgm_sources/ext_no11_raideen.flac`、供給元タイトルは未確認） |
 | 12 | 無敵ロボ トライダーG7 | トライダーG7のテーマ |  | 第2次Z／第3次Z／T | トライダーG7のテーマ | PS2参戦なし（Z無印には不参戦）。PSP／PS4・Switch。音源受領済み（2026-12-30、FLAC 44.1kHzステレオ 152.2秒、`agent-work/bgm_sources/ext_no12_trider-g7.flac`、供給元タイトルは未確認） |
 | 13 | 超電磁マシーン ボルテスV | ボルテスVの歌 |  | 第2次α／第3次α | ボルテスVの歌 | どちらもPS2。音源受領済み（2026-12-30、FLAC 44.1kHzステレオ 128.7秒、`agent-work/bgm_sources/ext_no13_voltes-v.flac`、供給元タイトルは未確認） |
-| 14 | 機動戦士Vガンダム | STAND UP TO THE VICTORY |  | α（DC版） | STAND UP TO THE VICTORY | PS2参戦なし。PS2以降では30のみだが、α for Dreamcastでよいと本人が決定（2026-12-30）。αのゲーム編曲そのもので、DC版はPS1版αの移植。音源受領済み（2026-12-30、FLAC 44.1kHzステレオ 171.8秒、`agent-work/bgm_sources/ext_no14_v-gundam_stand-up-to-the-victory.flac`） |
+| 14 | 機動戦士Vガンダム | STAND UP TO THE VICTORY |  | α（DC版） | STAND UP TO THE VICTORY | PS2参戦なし。PS2以降では30のみだが、α for Dreamcastでよいと本人が決定（2026-12-30）。αのゲーム編曲そのもので、DC版はPS1版αの移植。音源受領済み（2026-12-30、FLAC 44.1kHzステレオ 171.8秒）。2026-12-31 に本人が新ファイルへ差し替え：新音源は FLAC 48kHzステレオ 173.7秒、供給元タイトルは未確認（ファイル名からは特定できない）。現行音源は `agent-work/bgm_sources/ext_no14_v-gundam_stand-up-to-the-victory.flac`、旧音源（α DC版として受領したもの）は同名＋`.unused` で不使用 |
 
 ## ゲームオリジナル曲（No.15〜42）
 
