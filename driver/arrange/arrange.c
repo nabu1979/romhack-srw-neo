@@ -772,25 +772,33 @@ void arrange_tick(void)
     if (S->playing != 1) return;
 
     /* Ring refill on slot consumption (SPU IRQ at the next slot
-     * boundary), with a tick-count fallback for a missed flag. */
+     * boundary), with a tick-count watchdog for a missed flag.
+     * The order inside an event follows the F Route A resident:
+     * ack first, then arm the FOLLOWING boundary, and only then
+     * run the refill transfer -- the CPU transfer itself steps
+     * on the IRQ address, so the armed address must never sit
+     * inside the slot being written.  (ring_next still names
+     * the slot fill_ring_slot is about to write, so the
+     * following boundary is ring_next + 2.) */
     if (asp_irq_pending(&S->spu)) {
         asp_irq_ack(&S->spu);
+        S->irq_hits++;
         S->ticks_since_irq = 0;
         S->abs_played += ARRANGE_SLOT_BLOCKS;
-        fill_ring_slot();
         asp_irq_arm(&S->spu, ARRANGE_SPU_RING_L +
-                                 ((S->ring_next + 1u) %
+                                 ((S->ring_next + 2u) %
                                   ARRANGE_RING_SLOTS) *
                                      ARRANGE_SLOT_BYTES);
+        fill_ring_slot();
     } else if (++S->ticks_since_irq > 40u) {
         S->irq_missed++;
         S->ticks_since_irq = 0;
         S->abs_played += ARRANGE_SLOT_BLOCKS;
-        fill_ring_slot();
         asp_irq_arm(&S->spu, ARRANGE_SPU_RING_L +
-                                 ((S->ring_next + 1u) %
+                                 ((S->ring_next + 2u) %
                                   ARRANGE_RING_SLOTS) *
                                      ARRANGE_SLOT_BYTES);
+        fill_ring_slot();
     }
     /* Non-looping track end. */
     if (!S->loop_blocks && S->abs_played >= S->total_blocks) {

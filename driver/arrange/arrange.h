@@ -118,6 +118,13 @@ struct arrange_state {
     int32_t deferred_issue_pair;    /* re-issue this pair natively */
     int32_t deferred_takeover_pair; /* stop native pair, start its
                                        arrange payload */
+    /* Refill events that arrived through the SPU IRQ flag
+     * (irq_missed counts the watchdog-driven ones).  Appended
+     * at the end so every earlier field offset is unchanged.
+     * On v23 this stayed 0 for a whole track while irq_missed
+     * accounted for all 105 refills -- the counter pair is the
+     * discriminator for the IRQ path's health. */
+    uint32_t irq_hits;
 };
 
 /* The last 0x40 bytes of the owned metadata range

@@ -16,17 +16,25 @@
 #define SPUCNT_MODE_MASK 0x0030u
 #define SPUCNT_MODE_MANUAL 0x0010u /* transfer mode 1: CPU write */
 #define SPUSTAT_BUSY 0x0400u       /* bit10; bounded poll */
-/* SPUCNT bit 6 is the REVERB master enable, not an IRQ control:
- * setting it (as the F-derived code did under the name "IRQ9")
- * switches on the native driver's reverb, whose delay work area
- * (driver-configured at SPU RAM 0x68000) overwrites the arrange
- * ring R with reverb PCM while playback runs -- measured on the
- * v22 candidate as a moving PCM span inside ring R plus a fully
- * PCM-filled 0x70000-0x80000.  The IRQ enable is SPUCNT bit 7;
- * the IRQ flag itself is SPUSTAT bit 6, and it is acknowledged
- * by toggling the enable bit off and back on.  Bit 6 must be
- * left exactly as the game set it. */
-#define SPUCNT_IRQ_ENABLE 0x0080u  /* SPUCNT bit7: IRQ enable */
+/* SPUCNT bit 6 is the IRQ9 enable/acknowledge bit (PSX-SPX;
+ * the F Route A resident ships with exactly this, under the
+ * name SPUCNT_IRQ9 0x0040).  SPUCNT bit 7 is the REVERB master
+ * enable and must be left exactly as the game set it.  The
+ * earlier comment here had the two bits swapped, and v23 was
+ * built on it: its arm/ack toggled bit 7, so IRQ9 stayed
+ * disabled for the whole track and every refill fell to the
+ * 40-tick watchdog -- measured on v23 (504 GDB samples over
+ * 4334 frames of sound-test playback): 105 refill events,
+ * 105 watchdog, 0 IRQ-driven; abs_played advanced at 12.40
+ * blocks/frame against the nominal consumption of 26.25, so
+ * the ring content was re-heard at ~47% supply and the music
+ * crept forward in repeats (the user's report on v23).
+ * Separately, the rings stay clear of the native reverb work
+ * area [0x68000, 0x80000): on v22 the right ring sat at
+ * 0x68000 and was continuously rewritten with smooth
+ * PCM-like data while the left ring and the payload stayed
+ * intact (stage-3 doc section 9). */
+#define SPUCNT_IRQ_ENABLE 0x0040u  /* SPUCNT bit6: IRQ9 enable */
 #define SPUSTAT_IRQ9 0x0040u       /* STATX bit6: IRQ9 flag */
 
 void asp_init(struct arrange_spu *s)
@@ -131,10 +139,9 @@ int asp_irq_pending(struct arrange_spu *s)
 
 void asp_irq_ack(struct arrange_spu *s)
 {
-    /* Acknowledge = drop the IRQ enable bit (this clears the
-     * SPUSTAT IRQ flag) and restore it, so the net SPUCNT state
-     * is unchanged: the native driver also runs with the enable
-     * set, and playback re-arms a new address right after. */
+    /* Acknowledge = drop the IRQ9 enable bit; that clears the
+     * SPUSTAT IRQ flag.  The bit stays down until the next
+     * asp_irq_arm, which is also how the disarm on the stop
+     * path works (same shape as F's ra_spu_irq_ack). */
     s->spu[R_SPUCNT] = (uint16_t)(s->spu[R_SPUCNT] & ~SPUCNT_IRQ_ENABLE);
-    s->spu[R_SPUCNT] = (uint16_t)(s->spu[R_SPUCNT] | SPUCNT_IRQ_ENABLE);
 }
