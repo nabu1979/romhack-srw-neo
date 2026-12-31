@@ -125,6 +125,11 @@ struct arrange_state {
      * accounted for all 105 refills -- the counter pair is the
      * discriminator for the IRQ path's health. */
     uint32_t irq_hits;
+    /* Last sampled values of the two sound-option words, for the
+     * write-through sync in arrange.c (sync_setting_words).
+     * Appended at the end; 0xFFFFFFFF = not sampled yet. */
+    uint32_t prev_title;
+    uint32_t prev_sysw;
 };
 
 /* The last 0x40 bytes of the owned metadata range

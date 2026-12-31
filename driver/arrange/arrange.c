@@ -127,10 +127,57 @@ static uint32_t read_mode(void)
      * mono.  The sys_loaded() guard keeps the power-on window
      * (both words still zeroed, SYS not yet expanded) at NORMAL,
      * matching the game's power-on default of stereo; the only
-     * pairs issued in that window (logo/title) have no payload. */
+     * pairs issued in that window (logo/title) have no payload.
+     * One refinement measured on v24: entering the options screen
+     * re-derives the title word from the SYS word, so an
+     * uncommitted title-word edit is erased there;
+     * sync_setting_words() below commits edits to the other word
+     * so the pair stays consistent. */
     if (!sys_loaded()) return MODE_NORMAL;
     if (title == 0u || sysw == 0u) return MODE_ARRANGE;
     return MODE_NORMAL;
+}
+
+/* Write-through sync between the two sound-option words.
+ *
+ * Measured on v24 (user report, reproduced live): the title
+ * options screen writes ONLY the title word, and entering the
+ * options screen re-derives the title word from the SYS word.
+ * An arrange selection made in options therefore survived only
+ * until options was opened again: the re-derivation restored
+ * stereo, read_mode dropped to NORMAL and the reopened options
+ * screen displayed the normal label.  The SYS word is the one
+ * that persists (it is part of the expanded SYS structure that
+ * SYS saves carry), so a confirmed edit in either word is
+ * committed to the other word here.
+ *
+ * The title word changes only on a confirmed popup selection
+ * (highlight movement and cancel leave it untouched -- measured),
+ * and the SYS word changes only via the in-game system screen or
+ * a SYS load, so a change in exactly one word is unambiguous:
+ * propagate that word's value, converting the encoding
+ * (title: mono 0 / stereo 1; SYS: mono 0 / stereo 4).  A change
+ * in both at once (SYS reload cycle) is only tracked.  While
+ * SYS is not expanded yet, nothing is written. */
+static void sync_setting_words(void)
+{
+    volatile uint32_t *tw =
+        (volatile uint32_t *)(uintptr_t)ARRANGE_TITLE_WORD;
+    volatile uint32_t *sw =
+        (volatile uint32_t *)(uintptr_t)ARRANGE_SYS_WORD;
+    uint32_t t = *tw;
+    uint32_t s = *sw;
+    if (sys_loaded()) {
+        if (t != S->prev_title && s == S->prev_sysw) {
+            if ((t == 0u) != (s == 0u))
+                *sw = (t == 0u) ? 0u : 4u;
+        } else if (s != S->prev_sysw && t == S->prev_title) {
+            if ((s == 0u) != (t == 0u))
+                *tw = (s == 0u) ? 0u : 1u;
+        }
+    }
+    S->prev_title = *tw;
+    S->prev_sysw = *sw;
 }
 
 static uint32_t pair_volume(uint32_t pair)
@@ -559,7 +606,15 @@ static void start_service(void)
  * (applies from the next BGM command). */
 static void service_deferred(void)
 {
-    uint32_t mode = read_mode();
+    uint32_t mode;
+    /* The SEQ tick does not run in the title/options menus while
+     * no sequence is active (measured: tick crumb frozen there),
+     * so the setting-word sync also runs here, in hook context:
+     * the options->title transition fires a stop hook, and BGM
+     * issues fire on every screen change in game, which are the
+     * points by which a commit must have landed. */
+    sync_setting_words();
+    mode = read_mode();
     /* A toggle back before servicing cancels the deferred action. */
     if (mode != MODE_ARRANGE) S->deferred_takeover_pair = -1;
     if (mode != MODE_NORMAL) S->deferred_issue_pair = -1;
@@ -706,6 +761,7 @@ void arrange_on_driver_init(void)
 #ifdef ARRANGE_DIAG
     exc_recorder_install();
 #endif
+    sync_setting_words();
     hard_stop();
     S->native_pair = -1;
 }
@@ -719,6 +775,7 @@ void arrange_tick(void)
         (uint32_t)(uintptr_t)&mode;
 #endif
     CRUMB(1);
+    sync_setting_words();
     mode = read_mode();
     if (mode != S->mode) {
         S->mode = mode;
@@ -829,5 +886,7 @@ uint32_t arrange_init(void)
     S->pending_payload = -1;
     S->deferred_issue_pair = -1;
     S->deferred_takeover_pair = -1;
+    S->prev_title = 0xFFFFFFFFu;
+    S->prev_sysw = 0xFFFFFFFFu;
     return 1;
 }
