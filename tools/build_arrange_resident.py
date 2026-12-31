@@ -27,9 +27,16 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+# Ring placement: the native sound driver's reverb delay work
+# area starts at SPU RAM 0x68000 (measured on v22 save states:
+# with the reverb master enabled, PCM overwrites sweep
+# [0x68000, 0x80000) and race the ring refill).  The native VAB
+# occupancy ends below 0x48000 in every observed state.  The
+# rings therefore sit at 0x50000/0x58000, inside the measured
+# free span [0x48000, 0x68000).
 def build(zig, out, base, tracks_path, pair_map_path,
-          state_addr=STATE_ADDR_DEFAULT, spu_ring_l=0x60000,
-          spu_ring_r=0x68000, voices=(22, 23),
+          state_addr=STATE_ADDR_DEFAULT, spu_ring_l=0x50000,
+          spu_ring_r=0x58000, voices=(22, 23),
           container_base=7950576, tick=None, diag=False):
     tracks = json.loads(Path(tracks_path).read_text())
     pair_map = json.loads(Path(pair_map_path).read_text())
@@ -202,8 +209,8 @@ def main():
     p.add_argument('--tracks', type=Path, required=True)
     p.add_argument('--pair-map', type=Path, required=True)
     p.add_argument('--state-addr', default=hex(STATE_ADDR_DEFAULT))
-    p.add_argument('--spu-ring-l', default='0x60000')
-    p.add_argument('--spu-ring-r', default='0x68000')
+    p.add_argument('--spu-ring-l', default='0x50000')
+    p.add_argument('--spu-ring-r', default='0x58000')
     p.add_argument('--voices', default='22,23')
     p.add_argument('--container-base', type=int, default=7950576)
     p.add_argument('--diag', action='store_true',

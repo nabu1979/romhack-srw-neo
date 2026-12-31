@@ -16,7 +16,17 @@
 #define SPUCNT_MODE_MASK 0x0030u
 #define SPUCNT_MODE_MANUAL 0x0010u /* transfer mode 1: CPU write */
 #define SPUSTAT_BUSY 0x0400u       /* bit10; bounded poll */
-#define SPUCNT_IRQ9 0x0040u        /* ATTR bit6: enable/acknowledge */
+/* SPUCNT bit 6 is the REVERB master enable, not an IRQ control:
+ * setting it (as the F-derived code did under the name "IRQ9")
+ * switches on the native driver's reverb, whose delay work area
+ * (driver-configured at SPU RAM 0x68000) overwrites the arrange
+ * ring R with reverb PCM while playback runs -- measured on the
+ * v22 candidate as a moving PCM span inside ring R plus a fully
+ * PCM-filled 0x70000-0x80000.  The IRQ enable is SPUCNT bit 7;
+ * the IRQ flag itself is SPUSTAT bit 6, and it is acknowledged
+ * by toggling the enable bit off and back on.  Bit 6 must be
+ * left exactly as the game set it. */
+#define SPUCNT_IRQ_ENABLE 0x0080u  /* SPUCNT bit7: IRQ enable */
 #define SPUSTAT_IRQ9 0x0040u       /* STATX bit6: IRQ9 flag */
 
 void asp_init(struct arrange_spu *s)
@@ -111,7 +121,7 @@ int asp_write(struct arrange_spu *s, uint32_t spu_addr,
 void asp_irq_arm(struct arrange_spu *s, uint32_t spu_addr)
 {
     s->spu[R_IRQA] = (uint16_t)(spu_addr >> 3);
-    s->spu[R_SPUCNT] = (uint16_t)(s->spu[R_SPUCNT] | SPUCNT_IRQ9);
+    s->spu[R_SPUCNT] = (uint16_t)(s->spu[R_SPUCNT] | SPUCNT_IRQ_ENABLE);
 }
 
 int asp_irq_pending(struct arrange_spu *s)
@@ -121,5 +131,10 @@ int asp_irq_pending(struct arrange_spu *s)
 
 void asp_irq_ack(struct arrange_spu *s)
 {
-    s->spu[R_SPUCNT] = (uint16_t)(s->spu[R_SPUCNT] & ~SPUCNT_IRQ9);
+    /* Acknowledge = drop the IRQ enable bit (this clears the
+     * SPUSTAT IRQ flag) and restore it, so the net SPUCNT state
+     * is unchanged: the native driver also runs with the enable
+     * set, and playback re-arms a new address right after. */
+    s->spu[R_SPUCNT] = (uint16_t)(s->spu[R_SPUCNT] & ~SPUCNT_IRQ_ENABLE);
+    s->spu[R_SPUCNT] = (uint16_t)(s->spu[R_SPUCNT] | SPUCNT_IRQ_ENABLE);
 }
