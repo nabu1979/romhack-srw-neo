@@ -312,34 +312,87 @@ static int cd_service(int wait_all)
  * All CD work below is staged across arrange_tick calls instead,
  * where the main loop (and the counter) keeps running. */
 
+/* A wrapped (loop-head) source slot w reuses a window slot shared
+ * by every source slot congruent to w modulo ARRANGE_WINDOW_SLOTS
+ * (w, w+128, w+256, ...).  Prefetching w across the loop wrap is
+ * safe only once the window slot's CURRENT occupant has been
+ * fully copied in the current pass: before that point the two
+ * generations evict each other in turn and the frontier starves
+ * (measured on payload 0: abs_copied froze at source slot 152 =
+ * window slot 24 while chunks for source slots 152 and 24
+ * alternately completed and re-tagged window slot 24, and nearly
+ * every ring fill underran).  The copy frontier never re-reads a
+ * source block behind src_index(abs_copied), so an occupant whose
+ * end is at or behind that position is dead.
+ *
+ * The first version of this check tested only the w+128 mate.
+ * That is exact only when no w+256 slot exists; on payload 24
+ * (338 slots, head slot 42 with mates 170 and 298) the lookahead
+ * had already fetched tail slot 298 into head slot 42's window
+ * slot, the w+128 test (170, long copied) passed, and the head
+ * prefetch evicted the live tail data the frontier was about to
+ * copy: underruns cascaded from source block ~151k and abs_copied
+ * stalled while cd_src alternated 298<->45, 300<->46, ...
+ * Read the occupant from the tag word instead: it names exactly
+ * which source slot the window slot currently holds. */
+static int wrap_slot_dead(uint32_t w)
+{
+    uint32_t tag = S->tags[w % ARRANGE_WINDOW_SLOTS];
+    uint32_t occ;
+    if (tag == 0) return 1;          /* window slot never filled */
+    occ = tag - 1u;
+    if (occ == w) return 1;          /* already holds w itself */
+    return (uint64_t)(occ + 1u) * ARRANGE_SLOT_BLOCKS <=
+           (uint64_t)src_index(S->abs_copied);
+}
+
 /* Keep the window stocked ahead of the copy frontier. */
 static void filler_tick(void)
 {
     uint32_t k;
     if (S->cd_busy || S->playing == 0) return;
     if (*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD) return;
+    /* The scan below steps in 512-block strides anchored at
+     * abs_copied, whose phase modulo one slot is constant across a
+     * whole pass (fills advance in whole slots except at the wrap
+     * itself).  The slot containing the loop head is therefore
+     * stepped over for an entire pass whenever the stride phase
+     * misses the intro_blocks..slot-end sliver (for payload 0 that
+     * sliver is 7 blocks wide): the head slot then reaches the
+     * wrap unfetched and the straddling ring fill stalls on it
+     * (measured on v30: tag for window slot 23 still held the tail
+     * generation at the wrap, underruns +1 and 359 = 512-153
+     * blocks of lead lost per wrap).  Probe that one slot
+     * explicitly; the dead check keeps the probe silent until the
+     * tail occupant has been fully copied. */
+    if (S->loop_blocks) {
+        uint32_t hs = S->intro_blocks / ARRANGE_SLOT_BLOCKS;
+        if (!slot_tagged(hs) && wrap_slot_dead(hs)) {
+            cd_start(hs, 1u);
+            return;
+        }
+    }
     uint32_t prev_s = 0;
     int have_prev = 0;
+    int crossed = 0;
     for (k = 0; k < ARRANGE_LOOKAHEAD_SLOTS; k++) {
         uint64_t abs_b = S->abs_copied + (k << 9);
         uint32_t s, chunk, room, tslots;
         if (!S->loop_blocks && abs_b >= S->total_blocks) return;
         s = src_index(abs_b) / ARRANGE_SLOT_BLOCKS;
-        /* Never scan across the loop wrap.  The window holds 128
-         * slots and the tag names a single source generation, so a
-         * wrapped prefetch lands on the same window slots as the
-         * current generation's frontier: the two generations then
-         * evict each other in turn and the frontier starves
-         * (measured on payload 0: abs_copied froze at source slot
-         * 152 = window slot 24 while chunks for source slots 152
-         * and 24 alternately completed and re-tagged window slot
-         * 24, and nearly every ring fill underran).  The wrapped
-         * slots are fetched once the consumption frontier itself
-         * has wrapped; the ring buffer covers that fetch. */
-        if (have_prev && s < prev_s) return;
+        /* The scan may cross the loop wrap, but a wrapped slot is
+         * only fetched while its window occupant is dead
+         * (wrap_slot_dead).  Without the prefetch the loop head
+         * is fetched only after the frontier itself wraps, and
+         * the ring slot straddling the wrap underruns once per
+         * loop (the section-10 hitch: underruns +1 and about 350
+         * blocks of lead lost per wrap).  With it, the head is
+         * resident before the frontier arrives. */
+        if (have_prev && s < prev_s) crossed = 1;
         prev_s = s;
         have_prev = 1;
         if (slot_tagged(s)) continue;
+        if (crossed && !wrap_slot_dead(s)) return;
         /* Fill from s: clamp to chunk size, window wrap and the
          * end of the source slot range. */
         chunk = ARRANGE_CHUNK_SLOTS;
@@ -349,6 +402,10 @@ static void filler_tick(void)
         if (s + chunk > tslots) chunk = tslots - s;
         /* Do not overrun slots that are already tagged. */
         while (chunk > 0 && slot_tagged(s + chunk - 1u)) chunk--;
+        /* Nor slots whose window occupant is still live. */
+        if (crossed)
+            while (chunk > 0 && !wrap_slot_dead(s + chunk - 1u))
+                chunk--;
         if (!chunk) continue;
         cd_start(s, chunk);
         return;
