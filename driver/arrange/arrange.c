@@ -114,69 +114,106 @@ static uint32_t sys_loaded(void)
 
 static uint32_t read_mode(void)
 {
-    uint32_t title = *(volatile uint32_t *)(uintptr_t)ARRANGE_TITLE_WORD;
     uint32_t sysw = *(volatile uint32_t *)(uintptr_t)ARRANGE_SYS_WORD;
-    /* The two words are NOT written together (live-verified on the
-     * v6 candidate): the title options screen writes only the title
-     * word (mono 0 / stereo 1) and never commits it to the SYS
-     * structure; the SYS word (mono 0 / stereo 4) changes only via
-     * the in-game system screen or a SYS save/load cycle, and the
-     * game's own driver mono flag likewise ignores the title word
-     * until a SYS reload.  For this feature the option the user
-     * last set must win, so arrange engages when EITHER word reads
-     * mono.  The sys_loaded() guard keeps the power-on window
-     * (both words still zeroed, SYS not yet expanded) at NORMAL,
-     * matching the game's power-on default of stereo; the only
-     * pairs issued in that window (logo/title) have no payload.
-     * One refinement measured on v24: entering the options screen
-     * re-derives the title word from the SYS word, so an
-     * uncommitted title-word edit is erased there;
-     * sync_setting_words() below commits edits to the other word
-     * so the pair stays consistent. */
+    /* The setting is owned by opt_latch once any apply event has
+     * been observed (arrange_on_apply).  The latch exists because neither
+     * game word can be sampled reliably: the title word's address
+     * is title/options work memory (foreign data in game
+     * context), and in the cold-boot window both words read 0
+     * before the SYS expansion lands.  Before the first apply
+     * event, fall back to the SYS word; the pairs issued in that
+     * window (logo/title) have no payload either way, and once
+     * the game is running the SYS word holds the loaded setting. */
+    if (S->opt_latch >= 0)
+        return S->opt_latch ? MODE_ARRANGE : MODE_NORMAL;
     if (!sys_loaded()) return MODE_NORMAL;
-    if (title == 0u || sysw == 0u) return MODE_ARRANGE;
-    return MODE_NORMAL;
+    return sysw == 0u ? MODE_ARRANGE : MODE_NORMAL;
 }
 
-/* Write-through sync between the two sound-option words.
+/* Setting-word sampling and latch write-back.
  *
- * Measured on v24 (user report, reproduced live): the title
- * options screen writes ONLY the title word, and entering the
- * options screen re-derives the title word from the SYS word.
- * An arrange selection made in options therefore survived only
- * until options was opened again: the re-derivation restored
- * stereo, read_mode dropped to NORMAL and the reopened options
- * screen displayed the normal label.  The SYS word is the one
- * that persists (it is part of the expanded SYS structure that
- * SYS saves carry), so a confirmed edit in either word is
- * committed to the other word here.
+ * History: d18db8a added a write-through sync here that
+ * propagated a change in either word to the other, on the
+ * diagnosis that the options screen re-derives the title word
+ * from the SYS word on entry and erases uncommitted edits.
+ * Live measurement on the v25 candidate showed the mechanism is
+ * different, and that the propagation itself could erase edits:
  *
- * The title word changes only on a confirmed popup selection
- * (highlight movement and cancel leave it untouched -- measured),
- * and the SYS word changes only via the in-game system screen or
- * a SYS load, so a change in exactly one word is unambiguous:
- * propagate that word's value, converting the encoding
- * (title: mono 0 / stereo 1; SYS: mono 0 / stereo 4).  A change
- * in both at once (SYS reload cycle) is only tracked.  While
- * SYS is not expanded yet, nothing is written. */
+ *   - On options entry the module's all-stop sweep (~47 stop
+ *     hooks) runs BEFORE the module loads the SYS expansion into
+ *     the two words (sweep hits all sample the pre-load values,
+ *     (0,0) on a cold boot).  No hook and no tick runs inside
+ *     the options screens afterwards (breakpoint-verified across
+ *     cursor moves and popup confirms), so the first resident
+ *     context that can observe the loaded pair is the next BGM
+ *     issue/stop -- by which time a popup edit has also landed.
+ *     Against the pre-load baseline (0,0), "load stereo, then
+ *     edit to mono" is indistinguishable from "SYS word changed
+ *     to stereo", and the old rule propagated the SYS word over
+ *     the title word, erasing the edit and dropping read_mode
+ *     to NORMAL (reproduced live: sound-test play went native
+ *     with the title word restored to 1).
+ *   - The game's apply function (0x800D2F98) DOES run on popup
+ *     confirm (breakpoint-verified), and the setter branch it
+ *     takes is exactly the value being applied.  The commit
+ *     therefore moved there: see arrange_on_apply.
+ *
+ * The v27 candidate first added an adoption rule here (a SYS
+ * word change against a previously sampled plausible value was
+ * adopted into the latch).  Live measurement killed it: on
+ * options RE-entry the module restores both words from the
+ * memory-card-backed data (observed (0,0) -> (1,4) during the
+ * entry processing, with no apply and no resident context in
+ * between that could order the events), so the card's saved
+ * value is indistinguishable from a fresh user edit, and the
+ * adoption flipped the latch back to NORMAL on every re-entry
+ * -- the user's v24 report, reproduced.  The card only learns
+ * an edit when the game saves, so a reload is NOT a setting
+ * event and must never move the latch.
+ *
+ * What remains: once the latch holds a confirmed choice, the
+ * two words are written back from it here, so a reload is
+ * undone at the next resident context (the entry sweep's stop
+ * hooks run during entry processing) and the re-entered
+ * options screen shows the latched value.  Writing the title
+ * word outside the title/options screens is safe in the
+ * measured scope: the word is a BOOT BSS cell of the title
+ * module, sampled static across scenario dialogue play on v27;
+ * no in-game writer was observed.  The SYS word is only
+ * written while the SYS structure is expanded (sys_loaded). */
 static void sync_setting_words(void)
 {
     volatile uint32_t *tw =
         (volatile uint32_t *)(uintptr_t)ARRANGE_TITLE_WORD;
     volatile uint32_t *sw =
         (volatile uint32_t *)(uintptr_t)ARRANGE_SYS_WORD;
-    uint32_t t = *tw;
-    uint32_t s = *sw;
-    if (sys_loaded()) {
-        if (t != S->prev_title && s == S->prev_sysw) {
-            if ((t == 0u) != (s == 0u))
-                *sw = (t == 0u) ? 0u : 4u;
-        } else if (s != S->prev_sysw && t == S->prev_title) {
-            if ((s == 0u) != (t == 0u))
-                *tw = (s == 0u) ? 0u : 1u;
-        }
+    if (S->opt_latch >= 0 && sys_loaded()) {
+        uint32_t want_t = S->opt_latch ? 0u : 1u;
+        uint32_t want_s = S->opt_latch ? 0u : 4u;
+        if (*tw != want_t) *tw = want_t;
+        if (*sw != want_s) *sw = want_s;
     }
     S->prev_title = *tw;
+    S->prev_sysw = *sw;
+}
+
+/* Called from the setter veneers (arrange_entry.S) when one of
+ * the native sound setters is invoked from a sound-setting
+ * apply path -- the title/options apply function (0x800D2F98,
+ * measured live: it runs on popup confirm, and the setter it
+ * calls is exactly the value being applied) or one of the two
+ * map overlays' apply sites.  This is the one moment the user's
+ * confirmed choice is known exactly, with no sampling race.
+ * Latch it, and commit it to the SYS word: that is the word SYS
+ * saves carry.  The veneer performs the setter's own store to
+ * the native driver flag afterwards (with the mono setter's
+ * write value fixed to 0 for the stereo-fixed output). */
+void arrange_on_apply(uint32_t arrange)
+{
+    volatile uint32_t *sw =
+        (volatile uint32_t *)(uintptr_t)ARRANGE_SYS_WORD;
+    S->opt_latch = arrange ? 1 : 0;
+    *sw = arrange ? 0u : 4u;
     S->prev_sysw = *sw;
 }
 
@@ -694,15 +731,23 @@ uint32_t arrange_on_stop(uint32_t a0, uint32_t a1)
      * 0x30 against the BGM work area (a1 = 0x80190000), not with
      * the 0xFF00|pair form: measured at this hook (dozens of calls
      * during boot/navigation and on NEW GAME, where it stopped a
-     * playing arrange stream).  The sound test's own stop button
-     * does NOT come through this entry at all (hook call count
-     * unchanged across confirmed button presses) — it stops the
-     * native sequencer directly, so it cannot stop the arrange
-     * stream; known limitation.  Treat the 0x30 form as a stop of
-     * the arrange
-     * stream when one is playing or starting; with nothing playing,
-     * pass through so the native stop still runs for native tracks. */
-    if (a0 == 0x30u && a1 == 0x80190000u) {
+     * playing arrange stream).  The options module's exit stop
+     * uses command 0x9E against the same work area (measured at
+     * this hook on the options->title transition, ra =
+     * 0x800C04D8, with an arrange stream playing): passing it
+     * through left the stream running while the native stop
+     * reconfigured the shared SPU state, which killed the
+     * stream's IRQ and left the state machine in a zombie
+     * "playing" state (irq_missed climbing, no IRQ hits) — the
+     * freeze reported on returning from the sound test.  Treat
+     * both forms as a stop of the arrange stream when one is
+     * playing or starting; with nothing playing, pass through so
+     * the native stop still runs for native tracks.  The sound
+     * test's own stop button does NOT come through this entry at
+     * all (hook call count unchanged across confirmed button
+     * presses) — it stops the native sequencer directly, so it
+     * cannot stop the arrange stream; known limitation. */
+    if ((a0 == 0x30u || a0 == 0x9eu) && a1 == 0x80190000u) {
         if (S->start_stage != 0) S->start_stage = 0;
         if (S->playing) {
             S->pending_payload = -1;
@@ -888,5 +933,6 @@ uint32_t arrange_init(void)
     S->deferred_takeover_pair = -1;
     S->prev_title = 0xFFFFFFFFu;
     S->prev_sysw = 0xFFFFFFFFu;
+    S->opt_latch = -1;
     return 1;
 }

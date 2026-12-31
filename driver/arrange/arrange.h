@@ -130,6 +130,15 @@ struct arrange_state {
      * Appended at the end; 0xFFFFFFFF = not sampled yet. */
     uint32_t prev_title;
     uint32_t prev_sysw;
+    /* The resident's own latch of the sound-option setting:
+     * -1 = no apply event observed yet, 0 = normal, 1 = arrange.
+     * Set only by arrange_on_apply (the apply function's setter
+     * branches); sync_setting_words writes the two game words
+     * back from it so a memory-card reload cannot revert the
+     * choice.  read_mode prefers it over both game words.
+     * Appended at the end so every earlier field offset is
+     * unchanged. */
+    int32_t opt_latch;
 };
 
 /* The last 0x40 bytes of the owned metadata range
@@ -143,6 +152,7 @@ extern struct arrange_state *const arrange_state_ptr;
 /* Entry points called from arrange_entry.S trampolines. */
 uint32_t arrange_on_issue(uint32_t a0, uint32_t a1);
 uint32_t arrange_on_stop(uint32_t a0, uint32_t a1);
+void arrange_on_apply(uint32_t arrange);
 void arrange_on_driver_init(void);
 void arrange_tick(void);
 uint32_t arrange_init(void);

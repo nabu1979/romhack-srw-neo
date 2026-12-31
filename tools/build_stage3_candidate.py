@@ -11,9 +11,13 @@ This is f_style_integration.generate with four deltas:
      and appended after the tasks components, and its init is
      passed as the initializer's display_init slot;
   3. BOOT patches are added: issue/stop/driver-init hooks for
-     the arrange resident, the two sound-option label words and
-     the stereo-fix word.  Every patch's before-word is verified
-     against the target BOOT bytes at build time;
+     the arrange resident, the two sound-option label words, and
+     the two native sound setters' first words, redirected to
+     resident veneers that latch the applied setting (when the
+     caller is a sound-setting apply path) and perform the
+     setter body with the mono write value fixed to 0 (the
+     stereo-fixed output).  Every patch's before-word is
+     verified against the target BOOT bytes at build time;
   4. the report records the arrange placement and the tick-hook
      status (the periodic tick site is a separate runtime
      determination; without it the resident is built with the
@@ -29,6 +33,19 @@ ISSUE_ADDR = 0x80034170
 STOP_ADDR = 0x800342D4
 DRIVER_INIT_ADDR = 0x80033F4C
 STEREO_SETTER_ADDR = 0x800432CC
+# The two native sound setters themselves.  Their first words
+# are replaced with jumps to resident veneers that latch the
+# applied value when the caller is one of the game's
+# sound-setting apply paths (identified by $ra: the
+# title/options apply function and the two map overlays) and
+# otherwise perform the setter body -- the mono setter with its
+# write value fixed to 0, which is also the stereo-fixed patch
+# (it used to be a one-word edit of STEREO_SETTER_ADDR; the
+# veneer subsumes it).  See driver/arrange/arrange_entry.S.
+MONO_SETTER_ADDR = 0x800432CC
+MONO_SETTER_BEFORE = 0x34020001  # ori $v0, $zero, 1
+STEREO_SETTER_ENTRY = 0x800432E0
+STEREO_SETTER_ENTRY_BEFORE = 0x3C018008  # lui $at, 0x8008
 LABEL_MONO_ADDR = 0x800B6504 + 40    # record ID 0x2501 (mono slot)
 LABEL_STEREO_ADDR = 0x800B655C + 40  # record ID 0x2502 (stereo slot)
 DISPLACED_LW = 0x8F825B68            # lw $v0, 0x5b68($gp)
@@ -57,8 +74,6 @@ POPUP_PATCHES = [
     (0x800A1C24, 0xFFDAD8BD, 0xFFA7DFDB),
     (0x800A1C28, LABEL_STEREO_BEFORE, LABEL_NORMAL_AFTER),
 ]
-STEREO_BEFORE = 0x34020001           # ori $v0, $zero, 1
-STEREO_AFTER = 0x34020000            # ori $v0, $zero, 0
 
 
 def _jal(target):
@@ -223,7 +238,10 @@ def generate_stage3(original, target, map_bytes, music_profile,
          _j(int(sym['arrange_hook_driver_init'], 16))),
         (LABEL_MONO_ADDR, LABEL_MONO_BEFORE, LABEL_ARRANGE_AFTER),
         (LABEL_STEREO_ADDR, LABEL_STEREO_BEFORE, LABEL_NORMAL_AFTER),
-        (STEREO_SETTER_ADDR, STEREO_BEFORE, STEREO_AFTER),
+        (MONO_SETTER_ADDR, MONO_SETTER_BEFORE,
+         _j(int(sym['arrange_setter_mono'], 16))),
+        (STEREO_SETTER_ENTRY, STEREO_SETTER_ENTRY_BEFORE,
+         _j(int(sym['arrange_setter_stereo'], 16))),
     ]
     stage3_patches += POPUP_PATCHES
     for address, before, _after in stage3_patches:
