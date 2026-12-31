@@ -678,3 +678,62 @@ SLPS_005.50 は v23 と同一ハッシュ）。
 診断候補 v24diag：`private/candidates/stage3-v24diag-media/v24diag.chd`
 SHA-256 `853cc7a7555972228b42138b24031f9e575cf14241583e11d533d28b154f73c4`
 （394,466,115 B、chdman verify 合格）。
+
+## 11. 旧候補 CHD の整理（2026-12-31）
+
+本人の指示により、現行候補 v24 に supersede された旧候補・
+診断用・ゲート／PoC 用の媒体 CHD を削除した。削除前に
+全件の SHA-256 を実測し、docs 内に記録が無かったものは
+本節に記録してから削除した。残したもの：現行候補 v24 の
+CHD、作業中の v25set／v25wide（検証用に使用中）、原本の
+ゲームイメージ（game-images/、『新』本編）、F 側素材
+（agent-work/stage3/audio/ROUTE_A_ALL62_TRIAL69.chd）、
+参照用ゲームイメージ（agent-work/gate/work/fjp、srw3）。
+各媒体フォルダの track1.bin／track2.bin／MEDIA.json 等、
+CHD 以外の成果物は残している。
+
+削除した CHD（41 件、合計 18845649740 B）：
+
+| ファイル | サイズ (B) | SHA-256 |
+|---|---:|---|
+| `agent-work/gate/work/SRW_NEW_INTEGRATED_v013_TEST.chd` | 297814031 | `ce2360a998c4ed0ed0cee278b6b7498bf68411d4371da741864180163a535591` |
+| `agent-work/poc/base.chd` | 297789900 | `64313b4d9f86ad9f42c6ca45ad64104dd070197172f61649eefd63e0e5644436` |
+| `agent-work/poc/ext.chd` | 297807710 | `6673299d299096dd2f71956fb226805bfc6f3d152aa92db344523db1544ca1e5` |
+| `agent-work/poc/nocache.chd` | 297789886 | `6bc20d0e8b493a4355e3fcd586ff2e8a21dcc4c230762eb89cf766ff4953e4d3` |
+| `agent-work/poc/nocache2.chd` | 676842624 | `3f7008e742eb1b3086b75a21fce50388f7dcfbde8c1dfafc12fba0666f9b3d43` |
+| `agent-work/poc/upper8.chd` | 297789901 | `cb46d385cc429eeffefda87e9b4ae449755433534d499b11f6ca3523fddd8c28` |
+| `private/candidates/gate-b-nomusic-media/gate.chd` | 297789900 | `64313b4d9f86ad9f42c6ca45ad64104dd070197172f61649eefd63e0e5644436` |
+| `private/candidates/gate-control-media/control.chd` | 297816300 | `cc3db1fbe426e88a22484d2ba57400cc039999abd1a884ba00f6e5ab2784799f` |
+| `private/candidates/original-base-nocache2-media/nocache2.chd` | 676842624 | `3f7008e742eb1b3086b75a21fce50388f7dcfbde8c1dfafc12fba0666f9b3d43` |
+| `private/candidates/stage3-hiss2-media/hiss2.chd` | 811776384 | `df8a0644f4e398a268204940f60fc54eb28387f6fc71aad6a6c445a3dde07108` |
+| `private/candidates/stage3-hiss4-media/hiss4.chd` | 811776384 | `b8f1fa0b76a78be02bff0758772222084baac2eb9a60b4df6e6075147f92a354` |
+| `private/candidates/stage3-hiss5-media/hiss5.chd` | 811776384 | `01c94d9693e6ec7216a5c025c9eb86f94967f765177847a0ca9cb813893c89df` |
+| `private/candidates/stage3-hissue-media/hissue.chd` | 811776384 | `789a8d2a8de79151d7b03b7cf39869c6eaf0e5e2fd8291e72d072d69316156e2` |
+| `private/candidates/stage3-hpass-media/hpass.chd` | 811776384 | `81440d958a92b1c38946e311ada13bceeddbe80add9c2f1596bf774c6bdceceb` |
+| `private/candidates/stage3-n1-media/n1.chd` | 676842624 | `0539c9b49dcdd12e91f708a8e629a76f46fd081ce234b6c2b346ad43ce6e97d5` |
+| `private/candidates/stage3-n2-media/n2.chd` | 811776384 | `0ac7401f7338488fcba3b4ddcd991f19cf2025ae313784f6a4cf49e4979c877e` |
+| `private/candidates/stage3-v1-media/SRW_NEW_ARRANGE_v001_TEST.chd` | 394212155 | `b5078d30b69876652962ee8fdb5d750001175bfd18fc0895c197ab34efc00326` |
+| `private/candidates/stage3-v2-media/v2.chd` | 394212217 | `6258c3cf0cb8286ec7ce29fb12752aba2f69e013a5f13ed2cf40190b8c2516a6` |
+| `private/candidates/stage3-v3-media/v3.chd` | 394212218 | `cd7476d551e9cf16e68af9a420b4a8ad7d82eb0edf65302014ce57954def28b3` |
+| `private/candidates/stage3-v4-media/v4.chd` | 394212186 | `f80a8b3dee3e6adfc6b020665d8c7eff329944ee1dd2691db3f9dbfe42544ae2` |
+| `private/candidates/stage3-v5-media/v5.chd` | 394212220 | `d102bcb93821a99578301b542bb80cd60eed9d73117d0327b57b0e0d981fe484` |
+| `private/candidates/stage3-v6-media/v6.chd` | 394212241 | `5797874c23640c475962e29714d66f82aec463d828e9e20c1e6147ed508ebc19` |
+| `private/candidates/stage3-v7-media/v7.chd` | 394212238 | `1fe0d1b44adae410a6180b94cbd5774941cd1ce1b510d3cd96b2c69fe5f3d9c2` |
+| `private/candidates/stage3-v8-media/v8.chd` | 394465235 | `90e1647c79483e9abf7991661ab627a82d7fa730ff8cea23ab195b35b0ee2b76` |
+| `private/candidates/stage3-v9-media/v9.chd` | 394465221 | `d0d0c860679011048d853c3d64cc3b463203f4517e5e8b14a15ff6c005f4a976` |
+| `private/candidates/stage3-v10-media/v10.chd` | 394465274 | `d5cd3f48fd54816a0a6c674204ee26f7822c12c1b92e76986c84643ac9980506` |
+| `private/candidates/stage3-v11diag-media/v11diag.chd` | 394465399 | `e635635368d608cd43af05132861e9879974305f0cc33d9914f8400a766c56db` |
+| `private/candidates/stage3-v11diag-media.prev/v11diag.chd` | 394465406 | `9f313c0d43960a844ef647adc08b262e11a586c09a3efc853841f11c2b7a0ee3` |
+| `private/candidates/stage3-v12diag-media/v12diag.chd` | 394465402 | `aa0af99633c4571c4ad673e6f79e1da23c25ec8882a27655547a50ff2684ab3e` |
+| `private/candidates/stage3-v13diag-media/v13diag.chd` | 394465453 | `8591f978cc662fcd55cb2fa0a61efd5e0381ed75a7f2aaac36fabb18a7182a4b` |
+| `private/candidates/stage3-v14diag-media/v14diag.chd` | 394465657 | `b48f2c5013782c74b708e9864dde66f75408116832b9baf24195a9a78df7700a` |
+| `private/candidates/stage3-v15diag-media/v15diag.chd` | 394465713 | `4401bd330cbccfa1290af9b5e075774277e2166d1a5272dd8c62681acc397944` |
+| `private/candidates/stage3-v16diag-media/v16diag.chd` | 394465766 | `8726f81c1bc27245b511a66bad4a075d49cce3388b4018a563061bcb2bc99247` |
+| `private/candidates/stage3-v17diag-media/v17diag.chd` | 394465780 | `1d7dcdd01a9efc12bbe0e893555530a248972189a85f1520b7de1de2fb0adf05` |
+| `private/candidates/stage3-v18diag-media/v18diag.chd` | 394465833 | `7970f9010398a50f31c8886a5107acd2c7e9fa8718665d3ef3361b6318bf92d2` |
+| `private/candidates/stage3-v19-media/v19.chd` | 394465359 | `ded8e7aa2b7eb10135ec128a86331109ade60fefb0b2ba9068b1ac29ff601ad9` |
+| `private/candidates/stage3-v20diag-media/v20diag.chd` | 394465912 | `349f7b947e4d3ad40efd986b5705e806041a51c811eaadcf56eef667d056b73b` |
+| `private/candidates/stage3-v21diag-media/v21diag.chd` | 394465890 | `774881553d98839327948ea3b730ae49764efebdf91e5a397062a354707650b0` |
+| `private/candidates/stage3-v22-media/v22.chd` | 394465519 | `16297a4a2a1c5fd40b6cbe8aea6a3a23020ea9d30a7908dcdbf0f790c0fb040c` |
+| `private/candidates/stage3-v23-media/v23.chd` | 394465527 | `8a0d149a7736e74ae348712e929254b9a1be20efe16c3695ce922ea03c9c52a0` |
+| `private/candidates/stage3-v24diag-media/v24diag.chd` | 394466115 | `853cc7a7555972228b42138b24031f9e575cf14241583e11d533d28b154f73c4` |
