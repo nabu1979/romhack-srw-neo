@@ -25,7 +25,7 @@ ORIGINAL_EXTENTS = {'BGM_SEQ.BIN': 1046, 'BGM_VAB.BIN': 1421}
 
 def build(original_path, map_path, f_effect_path, seq_path, vab_path,
           container_path, output, zig, audio_dir, arrange_work,
-          tick=None):
+          tick=None, arrange_diag=False):
     original = Path(original_path).read_bytes()
     map_bytes = Path(map_path).read_bytes()
     seq = Path(seq_path).read_bytes()
@@ -57,7 +57,7 @@ def build(original_path, map_path, f_effect_path, seq_path, vab_path,
     image, contract, layout = build_stage3_candidate.generate_stage3(
         original, target, map_bytes, mp, window_profile, assets,
         zig=zig, audio_dir=audio_dir, arrange_work=arrange_work,
-        tick=tick)
+        tick=tick, arrange_diag=arrange_diag)
     generated = wrapper_generate(contract)
     need(set(generated) >= {'exe'}, 'wrapper generated')
     # Pad the VAB to a 2048-byte boundary before appending the
@@ -112,6 +112,7 @@ if __name__ == '__main__':
     for n in ('original', 'map', 'f-effect', 'seq', 'vab', 'container',
               'output', 'zig', 'audio-dir', 'arrange-work'):
         p.add_argument('--' + n, required=True)
+    p.add_argument('--arrange-diag', action='store_true')
     p.add_argument('--tick-hook')
     p.add_argument('--tick-before')
     p.add_argument('--tick-asm')
@@ -124,6 +125,7 @@ if __name__ == '__main__':
         tick = (int(a.tick_hook, 0), int(a.tick_before, 0), a.tick_asm,
                 int(a.tick_return, 0))
     r = build(a.original, a.map, a.f_effect, a.seq, a.vab, a.container,
-              a.output, a.zig, a.audio_dir, a.arrange_work, tick=tick)
+              a.output, a.zig, a.audio_dir, a.arrange_work, tick=tick,
+              arrange_diag=a.arrange_diag)
     print(json.dumps(dict(status=r['status'], artifacts=r['artifacts']),
                      indent=2))

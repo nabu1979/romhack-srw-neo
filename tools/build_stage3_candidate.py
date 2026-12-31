@@ -82,7 +82,7 @@ def _boot_word(target_bytes, address):
 
 def generate_stage3(original, target, map_bytes, music_profile,
                     target_profile, f_assets, *, zig, audio_dir,
-                    arrange_work, tick=None):
+                    arrange_work, tick=None, arrange_diag=False):
     import arrange_music_stub as music
     import music_cache_extension as music_full  # old_patches only
     import f_style_scatter as scatter
@@ -147,20 +147,40 @@ def generate_stage3(original, target, map_bytes, music_profile,
     blob, arep = arrange_build.build(
         Path(zig), Path(arrange_work), arrange_base,
         audio_dir / 'tracks.json', audio_dir / 'pair_map.json',
-        container_base=container_base, tick=build_tick)
+        container_base=container_base, tick=build_tick,
+        diag=arrange_diag)
     if tick:
-        # The trampoline's displaced instruction (template word 15)
-        # must reproduce the hooked entry word exactly.  A decimal /
-        # hex mixup in the caller's asm string (e.g. -48 for -0x48)
+        # The trampoline's displaced instruction (the word right
+        # before the final jump back to the resume address) must
+        # reproduce the hooked entry word exactly.  A decimal / hex
+        # mixup in the caller's asm string (e.g. -48 for -0x48)
         # silently shifts $sp and corrupts the caller's stack, so
         # verify the assembled word against the entry word here.
+        # (The trampoline body changed length when the stack switch
+        # was added, so locate the word structurally instead of by
+        # a fixed template offset.)
         tick_off = int(arep['symbols']['arrange_hook_tick'], 16) \
             - arrange_base
-        displaced = struct.unpack_from('<I', blob, tick_off + 60)[0]
+        later = [int(v, 16) - arrange_base
+                 for k, v in arep['symbols'].items()
+                 if int(v, 16) - arrange_base > tick_off]
+        tick_end = min(later) if later else len(blob)
+        j_word = (0x02 << 26) | ((tick[3] & 0x0FFFFFFF) >> 2)
+        words = struct.unpack_from(
+            '<%dI' % ((tick_end - tick_off) // 4), blob, tick_off)
+        js = [i for i, w in enumerate(words) if w == j_word]
+        need(len(js) == 1,
+             'tick trampoline: expected exactly one j to the resume '
+             'address, found %d' % len(js))
+        displaced = words[js[0] - 1]
         need(displaced == tick[1],
              'tick trampoline displaced word 0x%08x != entry word '
              '0x%08x' % (displaced, tick[1]))
     extension.extend(blob)
+    # Reserve the resident's BSS: it is not part of the blob, and the
+    # initializer appended below would otherwise be placed on top of
+    # it (the linker puts .bss immediately after the blob image).
+    extension.extend(bytes(arep['bss_bytes']))
     extension.extend(bytes((-len(extension)) % 16))
     arrange_init = int(arep['symbols']['arrange_init'], 16)
 

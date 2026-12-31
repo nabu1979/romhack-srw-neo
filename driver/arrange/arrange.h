@@ -110,9 +110,20 @@ struct arrange_state {
     uint32_t start_next;   /* next source slot of the head fill */
     uint32_t start_head;   /* head fill length in slots */
     uint32_t start_ticks;  /* ticks spent in the current stage */
+    /* Mode-toggle actions deferred to the next hook (game)
+     * context: the native issue/stop calls block on the driver's
+     * command queue, whose progress is driven by the very tick
+     * the toggle is detected in, so calling them from the tick
+     * can deadlock the game (measured freeze).  -1 = none. */
+    int32_t deferred_issue_pair;    /* re-issue this pair natively */
+    int32_t deferred_takeover_pair; /* stop native pair, start its
+                                       arrange payload */
 };
 
-_Static_assert(sizeof(struct arrange_state) <= 0x460,
+/* The last 0x40 bytes of the owned metadata range
+ * (0x80250C20..0x80250C60) are reserved for the diagnostic
+ * exception record written by exc_stub; see arrange.c. */
+_Static_assert(sizeof(struct arrange_state) <= 0x420,
                "arrange state fits the metadata tail");
 
 extern struct arrange_state *const arrange_state_ptr;

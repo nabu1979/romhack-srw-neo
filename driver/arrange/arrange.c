@@ -4,9 +4,46 @@ struct arrange_state *const arrange_state_ptr =
     (struct arrange_state *)(uintptr_t)ARRANGE_STATE_ADDR;
 
 #define S (arrange_state_ptr)
+
+/* Private stack for the arrange_tick call chain.
+ *
+ * Measured root cause of the stage-3 start crash: the native tick
+ * (SEQ engine update, 0x80041788) runs on a small dedicated stack in
+ * the 0x8005Bxxx BSS region.  A cd_prepare entered from that context
+ * sits at sp=0x8005B710, while every native caller of cd_prepare
+ * runs on the main stack (sp=0x801FFxxx).  cd_prepare's 296-byte
+ * frame, plus the pump/CD_WAIT chain below it, descends into live
+ * CD-subsystem and dispatcher data under that small stack (e.g. the
+ * words at 0x8005B640..0x8005B670) and overwrites the dispatcher's
+ * saved stack pointer.  The next dispatcher cycle then entered the
+ * tick with sp=2 (resp. -70 at the fault): AdES at the tick
+ * prologue store (EPC 0x80041798, BadVAddr = sp+0x44 =
+ * 0xFFFFFFFE) or an AdEL fetch at 0xFFFFFFFF.  The tick trampoline
+ * therefore switches to this private stack for the C call and
+ * restores the game stack afterwards. */
+static uint8_t arrange_tick_stack[8192] __attribute__((aligned(8)));
+uint8_t *arrange_tick_stack_top =
+    arrange_tick_stack + sizeof arrange_tick_stack;
 #define MODE_NORMAL 0u
 #define MODE_ARRANGE 1u
 #define MAGIC 0x3141524eu /* 'NAR1' */
+
+/* Diagnostic breadcrumb ring (16 entries) at 0x80250BC4, head
+ * counter at 0x80250C04: records the last arrange_tick / start_service
+ * / cd_service waypoints so a freeze can be localized to the code
+ * between the final two crumbs.  Diagnostic builds only
+ * (-DARRANGE_DIAG); a no-op in production builds. */
+#ifdef ARRANGE_DIAG
+#define CRUMB(n) do { \
+    volatile uint32_t *cr_ = (volatile uint32_t *)(uintptr_t)0x80250BC4u; \
+    uint32_t h_ = *(volatile uint32_t *)(uintptr_t)0x80250C04u; \
+    cr_[h_ & 15u] = (uint32_t)(n); \
+    *(volatile uint32_t *)(uintptr_t)0x80250C04u = h_ + 1u; \
+} while (0)
+#else
+#define CRUMB(n) do { } while (0)
+#endif
+
 
 typedef uint32_t (*prepare_fn)(uint32_t, uint32_t, uint32_t, uint32_t,
                                uint32_t *);
@@ -157,7 +194,10 @@ static int cd_service(int wait_all)
     uint32_t guard = 0;
     if (!S->cd_busy) return 1;
     for (;;) {
-        uint32_t st = cd_pump(S->cd_req);
+        uint32_t st;
+        CRUMB(10);
+        st = cd_pump(S->cd_req);
+        CRUMB(0xB0u + (st & 0x3fu));
         if (st == 5u) {
             uint32_t i;
             for (i = 0; i < S->cd_slots; i++)
@@ -194,11 +234,27 @@ static void filler_tick(void)
     uint32_t k;
     if (S->cd_busy || S->playing == 0) return;
     if (*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD) return;
+    uint32_t prev_s = 0;
+    int have_prev = 0;
     for (k = 0; k < ARRANGE_LOOKAHEAD_SLOTS; k++) {
         uint64_t abs_b = S->abs_copied + (k << 9);
         uint32_t s, chunk, room, tslots;
         if (!S->loop_blocks && abs_b >= S->total_blocks) return;
         s = src_index(abs_b) / ARRANGE_SLOT_BLOCKS;
+        /* Never scan across the loop wrap.  The window holds 128
+         * slots and the tag names a single source generation, so a
+         * wrapped prefetch lands on the same window slots as the
+         * current generation's frontier: the two generations then
+         * evict each other in turn and the frontier starves
+         * (measured on payload 0: abs_copied froze at source slot
+         * 152 = window slot 24 while chunks for source slots 152
+         * and 24 alternately completed and re-tagged window slot
+         * 24, and nearly every ring fill underran).  The wrapped
+         * slots are fetched once the consumption frontier itself
+         * has wrapped; the ring buffer covers that fetch. */
+        if (have_prev && s < prev_s) return;
+        prev_s = s;
+        have_prev = 1;
         if (slot_tagged(s)) continue;
         /* Fill from s: clamp to chunk size, window wrap and the
          * end of the source slot range. */
@@ -376,6 +432,7 @@ static void start_service(void)
     uint32_t chunk, room;
 
     if (S->start_stage == 0) return;
+    CRUMB(4);
     if (S->cd_busy) {
         if (++S->start_ticks > ARRANGE_START_TICK_LIMIT) {
             S->cd_errors++;
@@ -409,8 +466,14 @@ static void start_service(void)
         uint32_t hdr_off = ARRANGE_CONTAINER_BASE +
                            cfg->offset_sectors * 2048u;
         mem_zero(S->cd_req, sizeof S->cd_req);
+#ifdef ARRANGE_DIAG
+        *(volatile uint32_t *)(uintptr_t)0x80250C0Cu =
+            (uint32_t)(uintptr_t)&hdr_off;
+#endif
+        CRUMB(5);
         cd_prepare(ARRANGE_VAB_FILE_ID, ARRANGE_HDRBUF, hdr_off,
                    2048u, S->cd_req);
+        CRUMB(6);
         S->cd_busy = 1;
         S->cd_slots = 0;
         S->start_stage = 1;
@@ -418,6 +481,7 @@ static void start_service(void)
     }
 
     if (S->start_stage == 1) {
+        CRUMB(12);
         /* Header read completed: validate and set up the track. */
         uint32_t i, head;
         if (hdr[0] != 0x32534152u /* 'RAS2' */ || hdr[1] != 44100u ||
@@ -454,6 +518,7 @@ static void start_service(void)
     }
 
     if (S->start_stage == 2) {
+        CRUMB(13);
         if (S->start_next >= S->start_head) {
             S->start_stage = 0;
             finish_start();
@@ -480,10 +545,52 @@ static void start_service(void)
 /* Hooks                                                               */
 /* ------------------------------------------------------------------ */
 
+/* Perform the mode-toggle actions the tick had to defer.  The
+ * native issue/stop calls block until the driver's command queue
+ * drains, and the queue is advanced by the same per-frame driver
+ * tick the toggle is detected in: calling them from the tick
+ * deadlocked the game (measured: CPU spinning in the module's
+ * queue-wait loops on the tick stack after a toggle to normal).
+ * Hook invocations run in game context, where blocking is what
+ * the game itself does, so the deferred calls are serviced here,
+ * before the current call is handled (a new command supersedes
+ * the deferred one naturally).  If no hook fires for a while the
+ * action simply waits, matching the original setting semantics
+ * (applies from the next BGM command). */
+static void service_deferred(void)
+{
+    uint32_t mode = read_mode();
+    /* A toggle back before servicing cancels the deferred action. */
+    if (mode != MODE_ARRANGE) S->deferred_takeover_pair = -1;
+    if (mode != MODE_NORMAL) S->deferred_issue_pair = -1;
+    if (S->deferred_takeover_pair >= 0) {
+        int32_t pair = S->deferred_takeover_pair;
+        S->deferred_takeover_pair = -1;
+        native_stop((uint32_t)pair,
+                    *(volatile uint32_t *)(uintptr_t)0x80115EECu);
+        if (S->mode == MODE_ARRANGE && !S->playing &&
+            arrange_pair_payload[pair] >= 0)
+            begin_start(arrange_pair_payload[pair], pair);
+    }
+    if (S->deferred_issue_pair >= 0) {
+        int32_t pair = S->deferred_issue_pair;
+        S->deferred_issue_pair = -1;
+        S->native_pair = pair;
+        native_issue(0xff00u | (uint32_t)pair,
+                     *(volatile uint32_t *)(uintptr_t)0x80115EECu);
+    }
+}
+
 uint32_t arrange_on_issue(uint32_t a0, uint32_t a1)
 {
     uint32_t pair;
     int32_t payload;
+    CRUMB(0x31);
+    service_deferred();
+#ifdef ARRANGE_DIAG
+    *(volatile uint32_t *)(uintptr_t)0x80250C18u = a0;
+    *(volatile uint32_t *)(uintptr_t)0x80250C1Cu = a1;
+#endif
     if ((a0 & 0xff00u) != 0xff00u) return 1; /* SE path: native */
     pair = a0 & 0xffu;
     if (pair >= ARRANGE_PAIR_COUNT) return 1;
@@ -518,6 +625,37 @@ uint32_t arrange_on_issue(uint32_t a0, uint32_t a1)
 uint32_t arrange_on_stop(uint32_t a0, uint32_t a1)
 {
     uint32_t pair = a0 & 0xffu;
+    CRUMB(0x30);
+    service_deferred();
+#ifdef ARRANGE_DIAG
+    *(volatile uint32_t *)(uintptr_t)0x80250C10u = a0;
+    *(volatile uint32_t *)(uintptr_t)0x80250C14u = a1;
+    /* Call counter in the first word past the state struct
+     * (state ends at 0x80250AD8; the exception ring starts at
+     * 0x80250B00, so 0x80250AD8..0x80250B00 is free). */
+    *(volatile uint32_t *)(uintptr_t)0x80250AD8u += 1u;
+#endif
+    /* The game/module's BGM management stops BGM with command
+     * 0x30 against the BGM work area (a1 = 0x80190000), not with
+     * the 0xFF00|pair form: measured at this hook (dozens of calls
+     * during boot/navigation and on NEW GAME, where it stopped a
+     * playing arrange stream).  The sound test's own stop button
+     * does NOT come through this entry at all (hook call count
+     * unchanged across confirmed button presses) — it stops the
+     * native sequencer directly, so it cannot stop the arrange
+     * stream; known limitation.  Treat the 0x30 form as a stop of
+     * the arrange
+     * stream when one is playing or starting; with nothing playing,
+     * pass through so the native stop still runs for native tracks. */
+    if (a0 == 0x30u && a1 == 0x80190000u) {
+        if (S->start_stage != 0) S->start_stage = 0;
+        if (S->playing) {
+            S->pending_payload = -1;
+            start_fade();
+            return 0;
+        }
+        return 1;
+    }
     (void)a1;
     /* A stop for a track that is still starting cancels the
      * pending start. */
@@ -532,8 +670,42 @@ uint32_t arrange_on_stop(uint32_t a0, uint32_t a1)
     return 1;
 }
 
+/* Diagnostic exception recorder (stage-3 blocker work): the stub
+ * in arrange_entry.S records into the last 0x40 bytes of the owned
+ * metadata range (0x80250C20..0x80250C60), a fixed address in a
+ * region the stage-3 runs prove is exclusively ours (the arrange
+ * state at 0x80250800 behaves exactly as written there).  An
+ * earlier version recorded into a resident .bss buffer; its
+ * contents were found overwritten by an unidentified writer, so
+ * the record moved here.  Layout (word offsets from 0x80250C20):
+ *   [0] magic 0xE57C0001 (set by arrange_init)
+ *   [1] heartbeat (all vector entries)
+ *   [2] non-interrupt exception count
+ *   [3] first-exception flag
+ *   [4] first Cause, [5] first EPC
+ *   [6] last Cause, [7] last EPC, [8] last BadVAddr, [9] last SR
+ *   [10] last ra, [11] last sp, [12] last a0, [13] last a1,
+ *   [14] last t9, [15] last gp
+ * Installed over RAM exception vector word 0 at driver init. */
+#define EXC_REC_BASE 0x80250C20u
+#ifdef ARRANGE_DIAG
+extern void exc_stub(void);
+
+static void exc_recorder_install(void)
+{
+    volatile uint32_t *vec = (volatile uint32_t *)0x80000080u;
+    uint32_t want = 0x08000000u |
+        (((uint32_t)(uintptr_t)&exc_stub >> 2) & 0x03ffffffu);
+    if (*vec == 0x3c1a0000u)
+        *vec = want;
+}
+#endif
+
 void arrange_on_driver_init(void)
 {
+#ifdef ARRANGE_DIAG
+    exc_recorder_install();
+#endif
     hard_stop();
     S->native_pair = -1;
 }
@@ -542,27 +714,34 @@ void arrange_tick(void)
 {
     uint32_t mode;
     if (S->magic != MAGIC) return;
+#ifdef ARRANGE_DIAG
+    *(volatile uint32_t *)(uintptr_t)0x80250C08u =
+        (uint32_t)(uintptr_t)&mode;
+#endif
+    CRUMB(1);
     mode = read_mode();
     if (mode != S->mode) {
         S->mode = mode;
         if (mode == MODE_NORMAL && S->playing) {
-            /* Toggle to normal mid-stream: fade out, then let the
-             * native BGM for this pair take over (the F "re-request
-             * on toggle" behaviour). */
-            S->pending_payload = -2; /* sentinel: native re-issue */
+            /* Toggle to normal mid-stream: fade out and stop the
+             * stream here; the native re-issue of this pair (the F
+             * "re-request on toggle" behaviour) is deferred to the
+             * next hook context (see service_deferred) because the
+             * native issue call blocks on the driver queue. */
+            S->pending_payload = -3; /* sentinel: defer re-issue */
             S->pending_pair = S->cur_pair;
             start_fade();
         } else if (mode == MODE_ARRANGE && !S->playing &&
                    S->native_pair >= 0 &&
                    arrange_pair_payload[S->native_pair] >= 0) {
-            int32_t pair = S->native_pair;
+            /* Same deferral for the takeover: native_stop blocks
+             * the same way, so it is serviced from the next hook
+             * context, which then starts the arrange payload. */
+            S->deferred_takeover_pair = S->native_pair;
             S->native_pair = -1;
-            native_stop((uint32_t)pair,
-                        *(volatile uint32_t *)(uintptr_t)0x80115EECu);
-            begin_start(arrange_pair_payload[pair], pair);
         }
     }
-    if (S->cd_busy) cd_service(0);
+    if (S->cd_busy) { CRUMB(2); cd_service(0); CRUMB(3); }
     start_service();
 
     if (S->playing == 2) {
@@ -582,10 +761,10 @@ void arrange_tick(void)
             hard_stop();
             if (pend >= 0) {
                 begin_start(pend, pend_pair);
-            } else if (pend == -2 && pend_pair >= 0) {
-                S->native_pair = pend_pair;
-                native_issue(0xff00u | (uint32_t)pend_pair,
-                             *(volatile uint32_t *)(uintptr_t)0x80115EECu);
+            } else if (pend == -3 && pend_pair >= 0) {
+                /* Toggle-to-normal: hand the pair back to the
+                 * native side at the next hook context. */
+                S->deferred_issue_pair = pend_pair;
             }
         }
         return;
@@ -623,6 +802,16 @@ void arrange_tick(void)
 
 uint32_t arrange_init(void)
 {
+#ifdef ARRANGE_DIAG
+    volatile uint32_t *rec = (volatile uint32_t *)(uintptr_t)EXC_REC_BASE;
+    volatile uint32_t *ring = (volatile uint32_t *)(uintptr_t)0x80250B00u;
+    int i;
+    for (i = 0; i < 16; i++) rec[i] = 0;
+    rec[0] = 0xE57C0001u;
+    for (i = 0; i < 49; i++) ring[i] = 0; /* 8 entries * 6 words + head */
+    { volatile uint32_t *cr = (volatile uint32_t *)(uintptr_t)0x80250BC4u;
+      for (i = 0; i < 17; i++) cr[i] = 0; }
+#endif
     mem_zero(S, sizeof *S);
     S->magic = MAGIC;
     S->mode = MODE_NORMAL;
@@ -630,5 +819,7 @@ uint32_t arrange_init(void)
     S->cur_payload = -1;
     S->native_pair = -1;
     S->pending_payload = -1;
+    S->deferred_issue_pair = -1;
+    S->deferred_takeover_pair = -1;
     return 1;
 }

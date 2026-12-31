@@ -30,7 +30,7 @@ def sha(data):
 def build(zig, out, base, tracks_path, pair_map_path,
           state_addr=STATE_ADDR_DEFAULT, spu_ring_l=0x60000,
           spu_ring_r=0x68000, voices=(22, 23),
-          container_base=7950576, tick=None):
+          container_base=7950576, tick=None, diag=False):
     tracks = json.loads(Path(tracks_path).read_text())
     pair_map = json.loads(Path(pair_map_path).read_text())
     if isinstance(tracks, dict):
@@ -81,13 +81,21 @@ arrange_hook_tick:
     sw    $t0, 40($sp)
     sw    $ra, 36($sp)
     sw    $gp, 32($sp)
+    sw    $s7, 44($sp)
+    addu  $s7, $t0, $zero
     lui   $gp, %hi(0x8007B970)
     addiu $gp, $gp, %lo(0x8007B970)
+    lw    $sp, arrange_tick_stack_top
     jal   arrange_tick
     nop
+    addu  $sp, $s7, $zero
+    addiu $sp, $sp, -48
+    addiu $t1, $zero, -8
+    and   $sp, $sp, $t1
     lw    $ra, 36($sp)
     lw    $gp, 32($sp)
     lw    $t0, 40($sp)
+    lw    $s7, 44($sp)
     addu  $sp, $t0, $zero
     {asm}
     j     {resume}
@@ -125,9 +133,12 @@ arrange_hook_tick:
         (out / 'tmp').mkdir(exist_ok=True)
         env['TMPDIR'] = str(out / 'tmp')
     objects = []
+    flags = list(FLAGS)
+    if diag:
+        flags.append('-DARRANGE_DIAG')
     for name in ('arrange_spu.c', 'arrange.c', 'arrange_entry.S'):
         obj = out / (name + '.o')
-        subprocess.run([str(zig), 'cc', *FLAGS, '-I', str(src),
+        subprocess.run([str(zig), 'cc', *flags, '-I', str(src),
                         '-I', str(out), '-c', str(src / name),
                         '-o', str(obj)], check=True, env=env)
         objects.append(obj)
@@ -195,6 +206,8 @@ def main():
     p.add_argument('--spu-ring-r', default='0x68000')
     p.add_argument('--voices', default='22,23')
     p.add_argument('--container-base', type=int, default=7950576)
+    p.add_argument('--diag', action='store_true',
+                   help='build with ARRANGE_DIAG diagnostics')
     p.add_argument('--tick-hook', default=None)
     p.add_argument('--tick-asm', default=None)
     p.add_argument('--tick-return', default=None)
@@ -209,7 +222,7 @@ def main():
         state_addr=int(a.state_addr, 0), spu_ring_l=int(a.spu_ring_l, 0),
         spu_ring_r=int(a.spu_ring_r, 0),
         voices=tuple(int(x) for x in a.voices.split(',')),
-        container_base=a.container_base, tick=tick)
+        container_base=a.container_base, tick=tick, diag=a.diag)
     print(json.dumps(dict(blob_bytes=len(blob),
                           symbols=report['symbols']), indent=2))
 
