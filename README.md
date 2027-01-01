@@ -52,6 +52,7 @@ F完結編方式のBGMアレンジ再生を『新』へ移植する作業。オ�
 
 - `agent-work/`（git管理外、cloneには含まれない）：作業領域。主要な置き場は `bgm_sources/`（受領した音源）、`duckstation/`（観測用DuckStation。注意事項は[第3段の記録](docs/BGM_ARRANGE_STAGE3.md) §18.5・§19.5）、`stage3/`（第3段の調査スクリプトと作業メモ）、`neon-consult-20261230*/`（Neon相談の記録）。
 - `private/candidates/`（git管理外）：候補CHDの置き場。残る候補はv24、v34（対照用）、v36。新候補が旧候補をsupersedeしたら、SHA-256を第3段の記録へ記録してから旧CHDを削除する。
+- F完結編のCHD（git管理外、別途受け渡し）：F側23曲のペイロードの供給元であり、引き継ぎ素材に含まれる。所在の案内は[文書索引](docs/INDEX.md)「作業前提とその所在」。
 - git操作はラッパー `~/workspace/repos/git-gh.sh` 経由で行う。
 - 候補の発行、仕様の決定、未達要件の状態変化など、状態が大きく変わる節目では、同じ作業の中で本READMEの現行状態の節も更新する（[恒常ルール](docs/BGM_ARRANGE_STAGE3.md) §20）。
 

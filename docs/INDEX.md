@@ -97,6 +97,7 @@
 | --- | --- |
 | 候補CHDの置き場と運用（`private/candidates/`、git管理外。supersede時は SHA-256 を STAGE3 に記録してから旧CHDを削除） | README「第3段」節、STAGE3 §19.4 等の各候補の節 |
 | 作業音源の置き場（`agent-work/bgm_sources/`、git管理外） | STAGE3、[BGM_ARRANGE_PHASE_C_PREP](BGM_ARRANGE_PHASE_C_PREP.md) |
+| F完結編のCHD（F側23曲のペイロードの供給元。参照元 repo `nabu1979/romhack-srwf-rebuild` の完成版 TRIAL69 相当の媒体。git管理外で、引き継ぎ素材として別途受け渡される。2027-01-02 本人発言） | 本索引で明示（具体的な抽出手順の記録は repo 内に無い） |
 | DuckStation観測環境の置き場（`agent-work/duckstation/`、git管理外）と注意事項（Automatic Updaterダイアログ、再起動時のパッケージ喪失等） | STAGE3 §18.5・§19.5 ほか各節。導入時の記録は `docs/DUCKSTATION_SETUP.json`（2026-10-26、旧作業時のもの） |
 | 動作前提の設定値（RAM 16MB、VRAM 2MB、CD読み込み高速化） | README「第3段」節 |
 | Drive側の置き場（原本・作業成果のフォルダ） | README「原版・作業場所」 |
