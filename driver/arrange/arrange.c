@@ -141,20 +141,32 @@ static uint32_t sys_loaded(void)
 
 static uint32_t read_mode(void)
 {
-    uint32_t sysw = *(volatile uint32_t *)(uintptr_t)ARRANGE_SYS_WORD;
-    /* The setting is owned by opt_latch once any apply event has
-     * been observed (arrange_on_apply).  The latch exists because neither
-     * game word can be sampled reliably: the title word's address
-     * is title/options work memory (foreign data in game
-     * context), and in the cold-boot window both words read 0
-     * before the SYS expansion lands.  Before the first apply
-     * event, fall back to the SYS word; the pairs issued in that
-     * window (logo/title) have no payload either way, and once
-     * the game is running the SYS word holds the loaded setting. */
+    /* The setting is owned by opt_latch, and only by opt_latch
+     * (mode specification decided by the user, 2027-01-01):
+     * a session always starts in NORMAL, and the mode changes
+     * only when the user changes the setting in an options
+     * screen during that session -- the title options or the
+     * in-map system settings, both of which reach
+     * arrange_on_apply through the setter veneers.  The saved
+     * value on the memory card is never a mode source: there
+     * is no path that consults the card before the title, and
+     * the SYS word it lands in must not make the title menu
+     * play arrange from the first frame.
+     *
+     * This replaces the earlier SYS-word fallback.  Its
+     * rationale ("the pairs issued before the first apply have
+     * no payload either way") was falsified by pair 32, the
+     * title BGM, which does have a payload: with an
+     * arrange-saved card, v34 played the title in arrange from
+     * cold boot, which the user rejected.  The latch exists
+     * because neither game word can be sampled reliably (see
+     * the history at sync_setting_words); the fallback reached
+     * around it to the card, which is exactly what the
+     * specification forbids.  Before the first apply event of
+     * a session the mode is therefore NORMAL, unconditionally. */
     if (S->opt_latch >= 0)
         return S->opt_latch ? MODE_ARRANGE : MODE_NORMAL;
-    if (!sys_loaded()) return MODE_NORMAL;
-    return sysw == 0u ? MODE_ARRANGE : MODE_NORMAL;
+    return MODE_NORMAL;
 }
 
 /* Setting-word sampling and latch write-back.
