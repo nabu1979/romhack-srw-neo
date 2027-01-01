@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # Prefence修正：試用候補の判断表（未配布）
 
 source checkpoint `723e8a80517bce75445b1a61c3be879e09b025e1`、core SHA-256 `74c41aeec0843ff1724c010cd865b6fa910d0f9d599890538320a42a72dc7e92`。

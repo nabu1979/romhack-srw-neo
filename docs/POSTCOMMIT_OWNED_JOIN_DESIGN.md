@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # 認証済みskipのpostcommit join（設計検証中）
 
 [実state](V005_DARK_PHASE_STATE_REVIEW.md)と[元VMの6ケース](NATIVE_POSTCOMMIT_JOIN_CONTRACT.json)を根拠とする。production未接続、媒体未作成。

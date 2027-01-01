@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # v003 MAP表示込み試用候補 — 完成版ではない
 
 `SRW_NEW_MAP_SKIP_v003_TEST.chd`。v002のinput-only制御試作とは異なり、後段□入力・元MAP数字/HP・命中0用静止bar・自作MISS・退役復元を一つのresidentへ結合した候補。実GPU/実ゲーム確認はまだ無い。全要件の正本は[CURRENT_SCOPE](../requirements/CURRENT_SCOPE.md)。

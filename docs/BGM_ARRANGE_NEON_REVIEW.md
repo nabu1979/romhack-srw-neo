@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # Neon相談結果：BGMアレンジ切替の計画・設計監査（2026-12-30）
 
 本人の指示「現状の計画と設計をrepo含めてneonに相談してから進めて」を受け、Gemini API の `gemini-4-neon` へ計画・設計文書一式（BGM_ARRANGE_PLAN／PHASE_A／PHASE_B／PHASE_C_PREP／MAPPING の全文、前提要約、README要旨、CURRENT_SCOPE要旨）を送って監査を受けた記録。

@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # CPU binding lease単体
 
 2026-10-26。`map_display_lease.py` は未統合prototype。GPU/VRAM transactionや完成版skipではない。[snapshot表と原命令hash](MAP_DISPLAY_LEASE_MANIFEST.json)、[script/write-set](MAP_DISPLAY_SCRIPT_COMPONENT.md)。

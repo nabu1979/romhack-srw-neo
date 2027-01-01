@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # HP・数字だけを借りる最小lease案
 
 2026-10-26。実装候補の設計でありproduction完成ではない。元root全体の再実行を避ける。[寿命解析](MAP_PRESENTATION_LIFETIME.md)、[GPU fence](MAP_GPU_FENCE.md)、[素材manifest](MAP_PRESENTATION_ASSET_MANIFEST.json) と併せて扱う。

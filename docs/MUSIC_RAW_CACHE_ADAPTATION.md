@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # SRW3完成音楽raw cacheのNEW適応
 
 [前例照合と優先判断](SRW3_MEMORY_REFERENCE_MATRIX.md)を正本に、元音楽residentから破棄されたあとも同じraw要求を保持する方式を進める。BOM候補の配布は保留、v007媒体不変。BGM曲差替は別変更だが、変更後のfile/table identityをcache生成に渡す。

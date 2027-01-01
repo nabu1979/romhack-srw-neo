@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # 93表示controller
 
 **現在（2026-10-27）：** この部品はproduction sourceへ結合済み。v004本人試用は未成立で、未配布の後続sourceではactive進行を元DrawSync直後へ移し、VM93は入場・待機・一度だけterminal消費を担当する。RESULT=0/1/-1をownerに紐付け、未消費terminalの再admitを禁止する。[最新設計・限界](V004_RUNTIME_INVESTIGATION.md)。以下の「未統合」「5試験」は初期部品段階の記録であり、現在の完成主張ではない。

@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # 93 gateとcontrollerの結合（未配布）
 
 `tools/skip_display_gate.py` は正規93/IP80074046の受付を表示controllerへ接続するMIPS部品。旧raw/早期21入力hookや旧無条件bypassを公開しない。ROM/CHD/loaderにはまだ接続していない。

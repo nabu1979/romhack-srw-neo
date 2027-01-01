@@ -44,6 +44,17 @@ F完結編方式のBGMアレンジ再生を『新』へ移植する作業。オ�
 
 候補の実走確認は隔離環境のDuckStation（PC版）での計測であり、音そのものの採取はできていない。聴感の判定は本人の実機確認に依存する。
 
+## 文書の読み方
+
+文書全体の案内は[文書索引](docs/INDEX.md)。読み順は README（現行状態）→ [第3段の記録](docs/BGM_ARRANGE_STAGE3.md)（正本、最新は末尾の節。次の一手は§19.3）→ [BGM対応表](docs/BGM_ARRANGE_MAPPING.md) → [現行要件](requirements/CURRENT_SCOPE.md)（v015までの統合改修の正本）。docs配下の大部分は履歴文書で、冒頭に「履歴資料」の注記があるものは現在の状態を示さない。
+
+## 作業場所（ローカル）と作業ルール
+
+- `agent-work/`（git管理外、cloneには含まれない）：作業領域。主要な置き場は `bgm_sources/`（受領した音源）、`duckstation/`（観測用DuckStation。注意事項は[第3段の記録](docs/BGM_ARRANGE_STAGE3.md) §18.5・§19.5）、`stage3/`（第3段の調査スクリプトと作業メモ）、`neon-consult-20261230*/`（Neon相談の記録）。
+- `private/candidates/`（git管理外）：候補CHDの置き場。残る候補はv24、v34（対照用）、v36。新候補が旧候補をsupersedeしたら、SHA-256を第3段の記録へ記録してから旧CHDを削除する。
+- git操作はラッパー `~/workspace/repos/git-gh.sh` 経由で行う。
+- 候補の発行、仕様の決定、未達要件の状態変化など、状態が大きく変わる節目では、同じ作業の中で本READMEの現行状態の節も更新する（[恒常ルール](docs/BGM_ARRANGE_STAGE3.md) §20）。
+
 ## 原版・作業場所
 
 | 用途 | Google Drive（非公開） | 内容 |

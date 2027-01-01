@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # NEW MAP表示queue・task寿命の現在地
 
 確認日2026-10-26。原BOOT SHA256 `72062905696ec39575ed3593f3d3a93f6fc330263d7f1328afb76e737ac05a50`、展開MAP SHA256 `32efe62514e7f78bd99c54489b6818c5bb349445f56fa9a4d74fbd3802beeeab` の静的解析と限定native命令モデル。production hook・CHD変更なし。描画/GPU/実プレイの成功証拠ではない。

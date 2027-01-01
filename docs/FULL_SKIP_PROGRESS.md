@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # 全要件版skip：現在地
 
 本人 `1793015300.055669` により実装再開。正本は[CURRENT_SCOPE](../requirements/CURRENT_SCOPE.md)の全受入表。v002はHP/結果表示のない制御試作であり完成版ではない。現在は新しいsource-only候補を結合・検証中。**v003 TEST CHDとprivate Drive再結合は検証済みだが、本人試用でskip不成立**。[試用範囲](MAP_SKIP_V003_TRIAL.md)と[配布記録](MAP_SKIP_V003_DELIVERY.json)を参照。

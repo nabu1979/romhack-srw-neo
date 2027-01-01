@@ -1,3 +1,5 @@
+> **履歴資料**：本書は作業過程の記録であり、現在の状態を示すものではない。現行状態は [README](../README.md) と [文書索引](INDEX.md) を参照。
+
 # 専用HP・数字scriptと共有write-set
 
 2026-10-26。自作 `tools/map_display_scripts.py` とprivate原命令検証 `tools/test_map_display_scripts.py`。未統合。ゲーム表示・GPU成功・安全なlease全体の完成を意味しない。
