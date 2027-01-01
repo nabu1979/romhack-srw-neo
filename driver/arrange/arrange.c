@@ -957,8 +957,14 @@ uint32_t arrange_on_apply_direct(uint32_t cmd_id, uint32_t ra,
  * the stream's CD reads racing it corrupted the background
  * (the v33 regression).  The FS-idle gate in the start
  * machine does not cover that loader, so the start waits out
- * a fixed quiet period first. */
-#define ARRANGE_DIRECT_SETTLE_TICKS 240u
+ * a fixed quiet period first.  The value was 240 ticks in
+ * v34/v35; section 19 of the stage-3 document measured the
+ * ladder 240/120/60/0 in the isolated instance: 60 ticks
+ * keeps every measured scene (title return, prologue, map
+ * entry) free of drawing corruption, while 0 corrupts the
+ * title background persistently.  60 is the shortest
+ * verified value (30 was not measured). */
+#define ARRANGE_DIRECT_SETTLE_TICKS 60u
 uint32_t arrange_on_sub08(uint32_t pair)
 {
     int32_t payload;
