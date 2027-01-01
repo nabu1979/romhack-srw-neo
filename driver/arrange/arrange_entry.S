@@ -219,6 +219,63 @@ arrange_hook_apply_a:
     jr    $ra
     nop
 
+/* ---- v34 veneer: direct-path finalise (snd_dfc) ----
+ * The builder patches the first word of snd_dfc (0x80034DFC,
+ * entry+0: addiu $sp,$sp,-0x18) with a jump here; the patch's
+ * delay slot executes entry+4 (andi $a0,$a0,0xffff), so $a0 on
+ * entry here is already the masked command.  The C hook
+ * (arrange_on_dfc) diverts only finalises that arrive from the
+ * event interpreter's sub 0x10 handler: the native start is
+ * then skipped entirely and the function returns 0 (the same
+ * value the native finalise returns when its record search
+ * finds nothing, which the sub 0x10 handler already
+ * tolerates).  On the proceed path the displaced stack
+ * adjustment is replayed and execution resumes at entry+8,
+ * mirroring the apply veneers' hand-written tails. */
+    .globl arrange_hook_dfc
+arrange_hook_dfc:
+    addiu $sp, $sp, -80
+    sw    $ra, 76($sp)
+    sw    $gp, 72($sp)
+    sw    $a0, 68($sp)
+    sw    $a1, 64($sp)
+    sw    $a2, 60($sp)
+    sw    $a3, 56($sp)
+    sw    $t0, 52($sp)
+    sw    $t1, 48($sp)
+    sw    $t2, 44($sp)
+    sw    $v1, 40($sp)
+    sw    $at, 36($sp)
+    addiu $t0, $sp, 80
+    sw    $t0, 32($sp)
+    lui   $gp, GAME_GP_HI
+    addiu $gp, $gp, GAME_GP_LO
+    move  $a1, $ra
+    jal   arrange_on_dfc
+    nop
+    lw    $a0, 68($sp)
+    lw    $a1, 64($sp)
+    lw    $a2, 60($sp)
+    lw    $a3, 56($sp)
+    lw    $t0, 52($sp)
+    lw    $t1, 48($sp)
+    lw    $t2, 44($sp)
+    lw    $v1, 40($sp)
+    lw    $at, 36($sp)
+    lw    $gp, 72($sp)
+    beqz  $v0, .Lskip_arrange_hook_dfc
+    nop
+    lw    $ra, 76($sp)
+    addiu $sp, $sp, 80
+    addiu $sp, $sp, -0x18
+    j     0x80034e04
+    nop
+.Lskip_arrange_hook_dfc:
+    lw    $ra, 76($sp)
+    addiu $sp, $sp, 80
+    jr    $ra
+    nop
+
 /* Drain hook: stack-switching trampoline, mirroring the builder-
  * generated tick trampoline.  The drain (0x800345F0) is called from
  * the sound manager's pump, which runs on the same small dedicated

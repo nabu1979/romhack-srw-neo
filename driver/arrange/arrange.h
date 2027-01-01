@@ -174,6 +174,18 @@ struct arrange_state {
     /* v33 diagnostic event ring (see evlog in arrange.c). */
     uint32_t ev_head;
     uint32_t ev_ring[32][2];
+    /* v34: direct-path start settle gate.  start_age counts
+     * ticks since begin_start; a start may not touch the CD
+     * until its age reaches start_min_age (nonzero only for
+     * direct-path starts: a module that issued its BGM through
+     * the event interpreter may still be loading its graphics,
+     * and the stream's reads racing that load corrupt it --
+     * measured on the v33 title screen).  pending_min_age
+     * carries the value across the fade/pending handoff.
+     * Appended at the end. */
+    uint32_t start_age;
+    uint32_t start_min_age;
+    uint32_t pending_min_age;
 };
 
 /* The last 0x40 bytes of the owned metadata range

@@ -541,13 +541,21 @@ static void start_fade(void)
  * arrange_tick calls: wait for the CD queue to idle, read and
  * validate the RAS2 header, fill the head of the window, then set
  * up the SPU and key on (finish_start).  Nothing here blocks. */
-static void begin_start(int32_t payload, int32_t pair)
+static void begin_start_gated(int32_t payload, int32_t pair,
+                              uint32_t min_age)
 {
     evlog(3, (uint32_t)payload, (uint32_t)pair);
     S->start_payload = payload;
     S->start_pair = pair;
     S->start_ticks = 0;
+    S->start_age = 0;
+    S->start_min_age = min_age;
     S->start_stage = 3; /* wait for CD idle */
+}
+
+static void begin_start(int32_t payload, int32_t pair)
+{
+    begin_start_gated(payload, pair, 0);
 }
 
 /* SPU setup + first ring fill + key-on, run from the tick once
@@ -604,6 +612,7 @@ static void start_service(void)
 
     if (S->start_stage == 0) return;
     CRUMB(4);
+    S->start_age++;
     if (S->cd_busy) {
         if (++S->start_ticks > ARRANGE_START_TICK_LIMIT) {
             evlog(8, 0xBu, S->start_pair);
@@ -618,6 +627,11 @@ static void start_service(void)
     cfg = &arrange_tracks[S->start_payload];
 
     if (S->start_stage == 3) {
+        /* Direct-path starts additionally wait out a settle
+         * period (see ARRANGE_DIRECT_SETTLE_TICKS): the FS-idle
+         * run below does not cover module loaders that read the
+         * disc without raising the FS busy word. */
+        if (S->start_age < S->start_min_age) return;
         /* Wait until the native file system has been idle for a
          * run of consecutive ticks before touching the CD queue.
          * The CD sequencer is shared: live-observed on the v9
@@ -790,6 +804,7 @@ uint32_t arrange_on_issue(uint32_t a0, uint32_t a1)
             /* Fade the current stream, then start the new one. */
             S->pending_payload = payload;
             S->pending_pair = (int32_t)pair;
+            S->pending_min_age = 0;
             start_fade();
         } else {
             begin_start(payload, (int32_t)pair);
@@ -874,19 +889,21 @@ uint32_t arrange_on_stop(uint32_t a0, uint32_t a1)
  * by $ra); the manager's own issue/stop processing calls the
  * same functions with other return addresses and is untouched.
  *
- * A diverted apply leaves the native side silent (no block
- * table entry is registered, so the script's trailing by-id
- * finalise finds nothing to start) while the script's load and
- * wait subcommands still run to completion, and the resident
- * starts the pair's payload instead.  The native descriptor
- * build and CD loads are left running: they are harmless, and
- * the streamer's start machine already serialises its own CD
- * reads behind the native file-system idle gate. */
+ * v33 diverted here (suppressing the native applies); v34 no
+ * longer does: suppressing an apply starves the interpreter's
+ * phase machine, which re-issues the apply subcommand until
+ * the block-table entry exists (measured on v33: the title
+ * sequence looped on apply_b, and only the sub 0x08 stub's
+ * faked completion code let any direct sequence finish).
+ * The diversion moved to the by-id finalise (arrange_on_dfc),
+ * so this hook is observation-only: every apply proceeds
+ * natively, and the body below only keeps the resident's
+ * bookkeeping (native-pair tracking and stream retirement)
+ * aligned with what the native side is doing. */
 uint32_t arrange_on_apply_direct(uint32_t cmd_id, uint32_t ra,
                                  uint32_t is_a)
 {
     uint32_t pair;
-    int32_t payload;
     if (is_a) {
         if (ra != APPLY_A_RA_SUB0C) return 1;
     } else {
@@ -897,31 +914,10 @@ uint32_t arrange_on_apply_direct(uint32_t cmd_id, uint32_t ra,
     pair = cmd_id & 0xffu;
     if (pair >= ARRANGE_PAIR_COUNT) return 1;
     S->mode = read_mode();
-    payload = arrange_pair_payload[pair];
-    if (S->mode == MODE_ARRANGE && payload >= 0) {
-        /* Arrange payload over the direct path: suppress the
-         * native apply (both of them; the first one reached
-         * starts the stream) and drive our stream instead. */
-        evlog(2, cmd_id, is_a ? 0xA0u : 0xB0u);
-        S->native_pair = -1;
-        S->apply_diverts++;
-        S->direct_fake_pair = (int32_t)pair;
-        if (S->playing && S->cur_pair == (int32_t)pair) return 0;
-        if (S->start_stage != 0 &&
-            S->start_pair == (int32_t)pair) return 0;
-        if (S->playing) {
-            S->pending_payload = payload;
-            S->pending_pair = (int32_t)pair;
-            start_fade();
-        } else {
-            begin_start(payload, (int32_t)pair);
-        }
-        return 0;
-    }
-    /* Native side takes this pair (normal mode, or a pair with
-     * no payload: the logo and the eight exception tracks).
-     * Retire our stream if it is playing something else, and
-     * track the native pair as in arrange_on_issue. */
+    /* Native side takes this pair (in v34: every pair -- the
+     * stream takes over at the finalise instead, when it
+     * applies).  Retire our stream if it is playing something
+     * else, and track the native pair as in arrange_on_issue. */
     if (S->start_stage != 0 && S->start_pair != (int32_t)pair)
         S->start_stage = 0;
     if (S->playing && S->cur_pair != (int32_t)pair) {
@@ -932,17 +928,25 @@ uint32_t arrange_on_apply_direct(uint32_t cmd_id, uint32_t ra,
     return 1;
 }
 
-/* ---- v33: divert at the interpreter's sub 0x08 handler ----
- * Called from the arrange_sub08 stub with the command's
- * operand byte (a plain pair number; the indirect 0xFE/0xFF
- * forms never reach here).  Returns 1 when the pair is taken
- * over by the stream: the stub then reports the native phase
- * machine's completion code (0x5006) immediately, so the
- * script skips its load/apply subcommands for this pair.  The
- * script's trailing wait is released by the arrange_sub0d
- * stub via direct_fake_pair, and its by-id finalise finds no
- * native record.  Returns 0 for native handling (normal mode
- * or a pair without a payload). */
+/* ---- direct-path takeover decision ----
+ * v33 called this from the arrange_sub08 stub at the head of
+ * the interpreter's sub 0x08 handler and faked the phase
+ * machine's completion code; v34 calls it from
+ * arrange_on_dfc, at the sequence's by-id finalise, when the
+ * native build has genuinely completed.  Returns 1 when the
+ * pair is taken over by the stream (the caller then
+ * suppresses the native start), 0 for native handling
+ * (normal mode or a pair without a payload).
+ *
+ * Direct-path starts carry a settle delay
+ * (ARRANGE_DIRECT_SETTLE_TICKS): the issuing module may still
+ * be loading its graphics when its BGM sequence finishes --
+ * on the title screen that load runs after the finalise, and
+ * the stream's CD reads racing it corrupted the background
+ * (the v33 regression).  The FS-idle gate in the start
+ * machine does not cover that loader, so the start waits out
+ * a fixed quiet period first. */
+#define ARRANGE_DIRECT_SETTLE_TICKS 240u
 uint32_t arrange_on_sub08(uint32_t pair)
 {
     int32_t payload;
@@ -962,11 +966,37 @@ uint32_t arrange_on_sub08(uint32_t pair)
     if (S->playing) {
         S->pending_payload = payload;
         S->pending_pair = (int32_t)pair;
+        S->pending_min_age = ARRANGE_DIRECT_SETTLE_TICKS;
         start_fade();
     } else {
-        begin_start(payload, (int32_t)pair);
+        begin_start_gated(payload, (int32_t)pair,
+                          ARRANGE_DIRECT_SETTLE_TICKS);
     }
     return 1;
+}
+
+/* ---- v34: divert at the direct path's by-id finalise ----
+ * snd_dfc (0x80034DFC) is the sound manager's finalise: find
+ * the block-table record for a 0xFFxx command and start it.
+ * On the event interpreter's direct path it is called from
+ * inside the sub 0x10 handler (return address 0x800C0C84)
+ * after the script's build and wait phases have completed on
+ * real native records, so diverting here leaves the whole
+ * phase machine intact and only replaces what starts.
+ * (v33's title failure: the sub 0x08 stub resolved the title
+ * sequence's indirect operand to pair 0 and the stream played
+ * Dancouga's track under a corrupted background; the finalise
+ * receives the resolved 0xFF20 command directly.)  Calls
+ * from any other return address, and non-0xFF commands,
+ * proceed natively.  Returns 1 = proceed native, 0 = the
+ * native start is suppressed (the stream takes the pair). */
+#define DFC_RA_SUB10 0x800C0C84u
+uint32_t arrange_on_dfc(uint32_t cmd, uint32_t ra)
+{
+    if (ra != DFC_RA_SUB10) return 1;
+    if ((cmd & 0xff00u) != 0xff00u) return 1;
+    if ((cmd & 0xffu) >= ARRANGE_PAIR_COUNT) return 1;
+    return arrange_on_sub08(cmd & 0xffu) ? 0 : 1;
 }
 
 /* ---- v33: stop observation at the command-queue drain ----
@@ -1073,6 +1103,7 @@ void arrange_tick(void)
              * native issue call blocks on the driver queue. */
             S->pending_payload = -3; /* sentinel: defer re-issue */
             S->pending_pair = S->cur_pair;
+            S->pending_min_age = 0;
             start_fade();
         } else if (mode == MODE_ARRANGE && !S->playing &&
                    S->native_pair >= 0 &&
@@ -1097,8 +1128,9 @@ void arrange_tick(void)
         arrange_pair_payload[S->direct_fake_pair] >= 0 &&
         mode == MODE_ARRANGE &&
         !*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD) {
-        begin_start(arrange_pair_payload[S->direct_fake_pair],
-                    S->direct_fake_pair);
+        begin_start_gated(arrange_pair_payload[S->direct_fake_pair],
+                          S->direct_fake_pair,
+                          ARRANGE_DIRECT_SETTLE_TICKS);
     }
     if (S->cd_busy) { CRUMB(2); cd_service(0); CRUMB(3); }
     start_service();
@@ -1116,10 +1148,12 @@ void arrange_tick(void)
         if (!S->fade_left) {
             int32_t pend = S->pending_payload;
             int32_t pend_pair = S->pending_pair;
+            uint32_t pend_age = S->pending_min_age;
             S->pending_payload = -1;
+            S->pending_min_age = 0;
             hard_stop();
             if (pend >= 0) {
-                begin_start(pend, pend_pair);
+                begin_start_gated(pend, pend_pair, pend_age);
             } else if (pend == -3 && pend_pair >= 0) {
                 /* Toggle-to-normal: hand the pair back to the
                  * native side at the next hook context. */
