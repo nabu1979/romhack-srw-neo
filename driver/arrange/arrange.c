@@ -21,9 +21,21 @@ struct arrange_state *const arrange_state_ptr =
  * 0xFFFFFFFE) or an AdEL fetch at 0xFFFFFFFF.  The tick trampoline
  * therefore switches to this private stack for the C call and
  * restores the game stack afterwards. */
-static uint8_t arrange_tick_stack[8192] __attribute__((aligned(8)));
+static uint8_t arrange_tick_stack[6656] __attribute__((aligned(8)));
 uint8_t *arrange_tick_stack_top =
     arrange_tick_stack + sizeof arrange_tick_stack;
+
+/* Private stack for the arrange_on_drain call chain (1536 bytes,
+ * carved out of the former tick-stack reservation so the total BSS
+ * is unchanged).  The queue drain 0x800345F0 is called from the
+ * sound manager's pump on the same small-stack context as the tick;
+ * the first drain veneer ran arrange_on_drain on the caller's stack
+ * and wedged the manager queue (v33 cold boot stalled after the
+ * logo jingle; neutralising the drain hook in RAM released it,
+ * neutralising the two apply hooks did not). */
+static uint8_t arrange_drain_stack[1536] __attribute__((aligned(8)));
+uint8_t *arrange_drain_stack_top =
+    arrange_drain_stack + sizeof arrange_drain_stack;
 #define MODE_NORMAL 0u
 #define MODE_ARRANGE 1u
 #define MAGIC 0x3141524eu /* 'NAR1' */
@@ -97,6 +109,21 @@ static uint32_t ring_addr(unsigned ch)
 static uint32_t voice_mask(void)
 {
     return (1u << ARRANGE_VOICE_L) | (1u << ARRANGE_VOICE_R);
+}
+
+/* v33 diagnostic event ring in the state struct.  Written by
+ * the hook paths so a stuck sequence can be reconstructed
+ * after the fact from a memory dump.  Event codes:
+ * 1=sub08 (a=pair, b=ret), 2=apply_direct divert (a=cmd,
+ * b=is_a tag), 3=begin_start (a=payload, b=pair), 4=hard_stop,
+ * 8=start abort (a=stage: 1=header validation, 0xB=CD timeout;
+ * b=start_pair), 9=finish_start (a=pair). */
+static void evlog(uint32_t code, uint32_t a, uint32_t b)
+{
+    uint32_t i = S->ev_head & 31u;
+    S->ev_ring[i][0] = (code << 24) | (a & 0xFFFFFFu);
+    S->ev_ring[i][1] = b;
+    S->ev_head = S->ev_head + 1u;
 }
 
 /* ------------------------------------------------------------------ */
@@ -481,6 +508,7 @@ static void fill_ring_slot(void)
 
 static void hard_stop(void)
 {
+    evlog(4, 0, 0);
     /* An in-flight CD read is NOT drained here: spinning would
      * starve the pump's timebase (see the note at cd_service).
      * A driver (re)init means the native side is taking the CD
@@ -515,6 +543,7 @@ static void start_fade(void)
  * up the SPU and key on (finish_start).  Nothing here blocks. */
 static void begin_start(int32_t payload, int32_t pair)
 {
+    evlog(3, (uint32_t)payload, (uint32_t)pair);
     S->start_payload = payload;
     S->start_pair = pair;
     S->start_ticks = 0;
@@ -526,6 +555,7 @@ static void begin_start(int32_t payload, int32_t pair)
 static void finish_start(void)
 {
     uint32_t i;
+    evlog(9, (uint32_t)S->start_pair, 0);
 
     if (!S->spu_ready) {
         asp_init(&S->spu);
@@ -576,6 +606,7 @@ static void start_service(void)
     CRUMB(4);
     if (S->cd_busy) {
         if (++S->start_ticks > ARRANGE_START_TICK_LIMIT) {
+            evlog(8, 0xBu, S->start_pair);
             S->cd_errors++;
             S->cd_busy = 0;
             S->start_stage = 0;
@@ -628,6 +659,7 @@ static void start_service(void)
         if (hdr[0] != 0x32534152u /* 'RAS2' */ || hdr[1] != 44100u ||
             hdr[9] != ARRANGE_SLOT_BLOCKS ||
             hdr[10] != cfg->file_sectors) {
+            evlog(8, 1u, S->start_pair);
             S->cd_errors++;
             S->start_stage = 0;
             return;
@@ -743,6 +775,8 @@ uint32_t arrange_on_issue(uint32_t a0, uint32_t a1)
     if ((a0 & 0xff00u) != 0xff00u) return 1; /* SE path: native */
     pair = a0 & 0xffu;
     if (pair >= ARRANGE_PAIR_COUNT) return 1;
+    S->direct_fake_pair = -1; /* a queued command supersedes
+                               * any direct-path wait release */
     S->mode = read_mode();
     payload = arrange_pair_payload[pair];
     if (S->mode == MODE_ARRANGE && payload >= 0) {
@@ -774,6 +808,7 @@ uint32_t arrange_on_issue(uint32_t a0, uint32_t a1)
 uint32_t arrange_on_stop(uint32_t a0, uint32_t a1)
 {
     uint32_t pair = a0 & 0xffu;
+    S->direct_fake_pair = -1; /* see arrange_on_issue */
     CRUMB(0x30);
     service_deferred();
 #ifdef ARRANGE_DIAG
@@ -824,6 +859,155 @@ uint32_t arrange_on_stop(uint32_t a0, uint32_t a1)
         return 0;
     }
     if ((int32_t)pair == S->native_pair) S->native_pair = -1;
+    return 1;
+}
+
+/* ---- v33: the event interpreter's direct BGM path ----
+ * Scenario/event scripts (the prologue conversation included)
+ * do not issue BGM through the issue entry above: script
+ * subcommand 0x08 builds the play descriptors inline and the
+ * apply subcommands (0x0E for the VAB side, 0x0C for the SEQ
+ * side, 0x0B for the same VAB-side apply) call the manager's
+ * apply functions 0x80034B80 / 0x80034C2C directly.  The hooks
+ * sit on those two entries and divert only the calls that
+ * arrive from the interpreter's apply subcommands (identified
+ * by $ra); the manager's own issue/stop processing calls the
+ * same functions with other return addresses and is untouched.
+ *
+ * A diverted apply leaves the native side silent (no block
+ * table entry is registered, so the script's trailing by-id
+ * finalise finds nothing to start) while the script's load and
+ * wait subcommands still run to completion, and the resident
+ * starts the pair's payload instead.  The native descriptor
+ * build and CD loads are left running: they are harmless, and
+ * the streamer's start machine already serialises its own CD
+ * reads behind the native file-system idle gate. */
+uint32_t arrange_on_apply_direct(uint32_t cmd_id, uint32_t ra,
+                                 uint32_t is_a)
+{
+    uint32_t pair;
+    int32_t payload;
+    if (is_a) {
+        if (ra != APPLY_A_RA_SUB0C) return 1;
+    } else {
+        if (ra != APPLY_B_RA_SUB0E && ra != APPLY_B_RA_SUB0B)
+            return 1;
+    }
+    if ((cmd_id & 0xff00u) != 0xff00u) return 1;
+    pair = cmd_id & 0xffu;
+    if (pair >= ARRANGE_PAIR_COUNT) return 1;
+    S->mode = read_mode();
+    payload = arrange_pair_payload[pair];
+    if (S->mode == MODE_ARRANGE && payload >= 0) {
+        /* Arrange payload over the direct path: suppress the
+         * native apply (both of them; the first one reached
+         * starts the stream) and drive our stream instead. */
+        evlog(2, cmd_id, is_a ? 0xA0u : 0xB0u);
+        S->native_pair = -1;
+        S->apply_diverts++;
+        S->direct_fake_pair = (int32_t)pair;
+        if (S->playing && S->cur_pair == (int32_t)pair) return 0;
+        if (S->start_stage != 0 &&
+            S->start_pair == (int32_t)pair) return 0;
+        if (S->playing) {
+            S->pending_payload = payload;
+            S->pending_pair = (int32_t)pair;
+            start_fade();
+        } else {
+            begin_start(payload, (int32_t)pair);
+        }
+        return 0;
+    }
+    /* Native side takes this pair (normal mode, or a pair with
+     * no payload: the logo and the eight exception tracks).
+     * Retire our stream if it is playing something else, and
+     * track the native pair as in arrange_on_issue. */
+    if (S->start_stage != 0 && S->start_pair != (int32_t)pair)
+        S->start_stage = 0;
+    if (S->playing && S->cur_pair != (int32_t)pair) {
+        S->pending_payload = -1;
+        start_fade();
+    }
+    S->native_pair = (int32_t)pair;
+    return 1;
+}
+
+/* ---- v33: divert at the interpreter's sub 0x08 handler ----
+ * Called from the arrange_sub08 stub with the command's
+ * operand byte (a plain pair number; the indirect 0xFE/0xFF
+ * forms never reach here).  Returns 1 when the pair is taken
+ * over by the stream: the stub then reports the native phase
+ * machine's completion code (0x5006) immediately, so the
+ * script skips its load/apply subcommands for this pair.  The
+ * script's trailing wait is released by the arrange_sub0d
+ * stub via direct_fake_pair, and its by-id finalise finds no
+ * native record.  Returns 0 for native handling (normal mode
+ * or a pair without a payload). */
+uint32_t arrange_on_sub08(uint32_t pair)
+{
+    int32_t payload;
+    if (pair >= ARRANGE_PAIR_COUNT) { evlog(1, pair, 0); return 0; }
+    S->mode = read_mode();
+    payload = arrange_pair_payload[pair];
+    if (S->mode != MODE_ARRANGE || payload < 0) {
+        evlog(1, pair, 0);
+        return 0;
+    }
+    S->native_pair = -1;
+    S->direct_fake_pair = (int32_t)pair;
+    evlog(1, pair, 1);
+    if (S->playing && S->cur_pair == (int32_t)pair) return 1;
+    if (S->start_stage != 0 && S->start_pair == (int32_t)pair)
+        return 1;
+    if (S->playing) {
+        S->pending_payload = payload;
+        S->pending_pair = (int32_t)pair;
+        start_fade();
+    } else {
+        begin_start(payload, (int32_t)pair);
+    }
+    return 1;
+}
+
+/* ---- v33: stop observation at the command-queue drain ----
+ * Every queued sound command -- the sound test's stop button
+ * included -- is retired by the manager's drain function
+ * (0x800345F0), which pops the last queue slot and stops every
+ * live record matching the command's ID (the slot's +8 field).
+ * The hook observes the slot at drain entry: when the command
+ * targets the pair the stream is playing (or starting), the
+ * stream fades out with it.  The native retirement always runs.
+ * This closes the gap left in arrange_on_stop above: the sound
+ * test's stop button never reaches the stop entry (its command
+ * is enqueued by the UI module and only takes effect here),
+ * which is why it could not stop the arrange stream. */
+uint32_t arrange_on_drain(void)
+{
+    uint32_t count = *(volatile uint32_t *)(uintptr_t)
+        ARRANGE_QUEUE_COUNT;
+    const uint16_t *slot;
+    uint32_t id, pair;
+    if (count == 0 || count > 64u) return 1;
+    slot = (const uint16_t *)(uintptr_t)
+        (ARRANGE_QUEUE_BASE + (count - 1u) * 28u);
+    id = slot[4]; /* +8 */
+    if ((id & 0xff00u) != 0xff00u) return 1;
+    pair = id & 0xffu;
+    if (pair >= ARRANGE_PAIR_COUNT) return 1;
+    S->mode = read_mode();
+    if (S->mode != MODE_ARRANGE) return 1;
+    if (S->start_stage != 0 && S->start_pair == (int32_t)pair)
+        S->start_stage = 0;
+    if ((int32_t)pair == S->direct_fake_pair)
+        S->direct_fake_pair = -1; /* a queued stop supersedes
+                                   * the direct cue (and its
+                                   * tick-side start retry) */
+    if (S->playing && S->cur_pair == (int32_t)pair &&
+        S->playing != 2) {
+        S->pending_payload = -1;
+        start_fade();
+        S->drain_stops++;
+    }
     return 1;
 }
 
@@ -899,6 +1083,22 @@ void arrange_tick(void)
             S->deferred_takeover_pair = S->native_pair;
             S->native_pair = -1;
         }
+    }
+    /* v33: a diverted direct-path start can lose its first
+     * header read to the scene transition's own load traffic
+     * (measured at the title entry: the start aborted, and the
+     * game's later re-issue of the same cue succeeded).  While
+     * the script's diverted pair is still pending, retry the
+     * start from the tick; the start machine's own FS-idle
+     * gate still serialises the actual CD reads. */
+    if (S->direct_fake_pair >= 0 && !S->playing &&
+        S->start_stage == 0 &&
+        S->cur_pair != S->direct_fake_pair &&
+        arrange_pair_payload[S->direct_fake_pair] >= 0 &&
+        mode == MODE_ARRANGE &&
+        !*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD) {
+        begin_start(arrange_pair_payload[S->direct_fake_pair],
+                    S->direct_fake_pair);
     }
     if (S->cd_busy) { CRUMB(2); cd_service(0); CRUMB(3); }
     start_service();
@@ -991,5 +1191,6 @@ uint32_t arrange_init(void)
     S->prev_title = 0xFFFFFFFFu;
     S->prev_sysw = 0xFFFFFFFFu;
     S->opt_latch = -1;
+    S->direct_fake_pair = -1;
     return 1;
 }

@@ -55,6 +55,26 @@
 #define NATIVE_CD_PUMP 0x80032DA0u
 #define NATIVE_CD_WAIT 0x8004BA04u
 
+/* v33: the event interpreter's direct BGM path never reaches
+ * the issue/stop entries; it builds descriptors inline (script
+ * subcommands 0x08/0x0A) and applies them through the manager's
+ * two apply functions.  The hooks sit on those apply entries
+ * and only divert calls arriving from the interpreter's apply
+ * subcommands ($ra values below; the manager's own issue/stop
+ * processing calls the same functions with other $ra values
+ * and is left alone). */
+#define APPLY_B_RA_SUB0E 0x800C0C20u /* sub 0x0E: VAB-side apply */
+#define APPLY_B_RA_SUB0B 0x800C0B7Cu /* sub 0x0B: VAB-side apply */
+#define APPLY_A_RA_SUB0C 0x800C0BACu /* sub 0x0C: SEQ-side apply */
+
+/* v33: the sound manager's command queue.  Every stop that the
+ * game issues -- the sound test's stop button included -- is
+ * enqueued as a record and later retired by the drain function
+ * (0x800345F0), which the hook observes: the slot being retired
+ * (base + (count-1)*28) carries the target command ID at +8. */
+#define ARRANGE_QUEUE_BASE 0x800814D8u
+#define ARRANGE_QUEUE_COUNT 0x80078090u
+
 struct arrange_track_cfg {
     uint32_t offset_sectors; /* inside the container */
     uint32_t file_sectors;
@@ -139,6 +159,21 @@ struct arrange_state {
      * Appended at the end so every earlier field offset is
      * unchanged. */
     int32_t opt_latch;
+    /* v33 hook counters (diagnostics only).  apply_diverts
+     * counts native applies suppressed on the direct event
+     * path; drain_stops counts queue retirements that matched
+     * the playing stream and started its fade-out.  Appended
+     * at the end so every earlier field offset is unchanged. */
+    uint32_t apply_diverts;
+    uint32_t drain_stops;
+    /* v33: the pair whose direct-path apply was diverted and
+     * whose arrange start the event script's sub 0x0D wait must
+     * be released for (see arrange_sub0d in arrange_entry.S).
+     * -1 = none.  Appended at the end. */
+    int32_t direct_fake_pair;
+    /* v33 diagnostic event ring (see evlog in arrange.c). */
+    uint32_t ev_head;
+    uint32_t ev_ring[32][2];
 };
 
 /* The last 0x40 bytes of the owned metadata range
@@ -152,6 +187,10 @@ extern struct arrange_state *const arrange_state_ptr;
 /* Entry points called from arrange_entry.S trampolines. */
 uint32_t arrange_on_issue(uint32_t a0, uint32_t a1);
 uint32_t arrange_on_stop(uint32_t a0, uint32_t a1);
+uint32_t arrange_on_apply_direct(uint32_t cmd_id, uint32_t ra,
+                                 uint32_t is_a);
+uint32_t arrange_on_sub08(uint32_t pair);
+uint32_t arrange_on_drain(void);
 void arrange_on_apply(uint32_t arrange);
 void arrange_on_driver_init(void);
 void arrange_tick(void);

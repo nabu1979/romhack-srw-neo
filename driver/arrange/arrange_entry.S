@@ -127,6 +127,256 @@ arrange_hook_stop:
     lw    $v0, 0x5b68($gp)
     VENEER_TAILS arrange_hook_stop, 0x800342dc, 0x40
 
+/* ---- v33 veneers: direct-path applies + queue drain ----
+ * The apply hooks patch the FIRST word of the manager's apply
+ * functions; the patch jump's delay slot executes entry+4:
+ *   apply_b 0x80034B80: entry+0 addiu $sp,$sp,-0x18 (displaced),
+ *                       entry+4 move $t1,$a0 (delay slot, harmless)
+ *   apply_a 0x80034C2C: entry+0 addiu $sp,$sp,-0x20 (displaced),
+ *                       entry+4 lw $v0, 0x5b60($gp) (delay slot;
+ *                       the loaded block-counter $v0 is live into
+ *                       the body, so the proceed tail re-executes
+ *                       the load after the C call clobbered $v0)
+ *   drain   0x800345F0: entry+0 lw $v1, 0x5b68($gp) (displaced),
+ *                       entry+4 addiu $sp,$sp,-0x28 (delay slot,
+ *                       so SPFIX is 0x28 on the unused skip tail)
+ * The C body for the applies receives (cmd_id, $ra, is_a) so it
+ * can restrict the diversion to the event interpreter's apply
+ * subcommands. */
+.macro VENEER_PROLOGUE_APPLY impl, isa
+    addiu $sp, $sp, -80
+    sw    $ra, 76($sp)
+    sw    $gp, 72($sp)
+    sw    $a0, 68($sp)
+    sw    $a1, 64($sp)
+    sw    $a2, 60($sp)
+    sw    $a3, 56($sp)
+    sw    $t0, 52($sp)
+    sw    $t1, 48($sp)
+    sw    $t2, 44($sp)
+    sw    $v1, 40($sp)
+    sw    $at, 36($sp)
+    addiu $t0, $sp, 80
+    sw    $t0, 32($sp)
+    lui   $gp, GAME_GP_HI
+    addiu $gp, $gp, GAME_GP_LO
+    move  $a0, $a1
+    lw    $a1, 76($sp)
+    addiu $a2, $zero, \isa
+    jal   \impl
+    nop
+    lw    $a0, 68($sp)
+    lw    $a1, 64($sp)
+    lw    $a2, 60($sp)
+    lw    $a3, 56($sp)
+    lw    $t0, 52($sp)
+    lw    $t1, 48($sp)
+    lw    $t2, 44($sp)
+    lw    $v1, 40($sp)
+    lw    $at, 36($sp)
+    lw    $gp, 72($sp)
+.endm
+
+/* The apply hooks cannot use VENEER_TAILS on the proceed path:
+ * their displaced word is the function's stack adjustment, and
+ * executing it before the shared tail would shift the tail's
+ * $ra reload (76($sp)) onto the saved-$t0 slot.  The tails are
+ * therefore written out by hand: reload $ra from the prologue
+ * frame first, undo the prologue frame, then execute the
+ * displaced stack adjustment and resume at entry+8.  The skip
+ * tails return with SP back at the caller's value (the patch
+ * jump's delay slot was a move / a $v0 load, no stack change). */
+    .globl arrange_hook_apply_b
+arrange_hook_apply_b:
+    VENEER_PROLOGUE_APPLY arrange_on_apply_direct, 0
+    beqz  $v0, .Lskip_arrange_hook_apply_b
+    nop
+    lw    $ra, 76($sp)
+    addiu $sp, $sp, 80
+    addiu $sp, $sp, -0x18
+    j     0x80034b88
+    nop
+.Lskip_arrange_hook_apply_b:
+    lw    $ra, 76($sp)
+    addiu $sp, $sp, 80
+    jr    $ra
+    nop
+
+    .globl arrange_hook_apply_a
+arrange_hook_apply_a:
+    VENEER_PROLOGUE_APPLY arrange_on_apply_direct, 1
+    beqz  $v0, .Lskip_arrange_hook_apply_a
+    nop
+    lw    $ra, 76($sp)
+    addiu $sp, $sp, 80
+    lw    $v0, 0x5b60($gp)
+    addiu $sp, $sp, -0x20
+    j     0x80034c34
+    nop
+.Lskip_arrange_hook_apply_a:
+    lw    $ra, 76($sp)
+    addiu $sp, $sp, 80
+    jr    $ra
+    nop
+
+/* Drain hook: stack-switching trampoline, mirroring the builder-
+ * generated tick trampoline.  The drain (0x800345F0) is called from
+ * the sound manager's pump, which runs on the same small dedicated
+ * stack family as the SEQ tick (see the arrange.c note on the tick
+ * stack): running the C observer on the caller's stack descended
+ * into live manager data and wedged the queue (cold boot stalled
+ * after the logo jingle; neutralising this hook in RAM released
+ * it).  The C call therefore runs on arrange_drain_stack.  At hook
+ * entry the patch's delay slot (entry+4: addiu $sp,$sp,-0x28) has
+ * already run, so the caller $sp saved here is entry_sp-0x28, which
+ * is exactly the frame base the native body expects at entry+8. */
+    .globl arrange_hook_drain
+arrange_hook_drain:
+    addu  $t0, $sp, $zero
+    addiu $sp, $sp, -48
+    addiu $t1, $zero, -8
+    and   $sp, $sp, $t1
+    sw    $t0, 40($sp)
+    sw    $ra, 36($sp)
+    sw    $gp, 32($sp)
+    sw    $s7, 44($sp)
+    addu  $s7, $t0, $zero
+    lui   $gp, %hi(0x8007B970)
+    addiu $gp, $gp, %lo(0x8007B970)
+    lw    $sp, arrange_drain_stack_top
+    jal   arrange_on_drain
+    nop
+    addu  $sp, $s7, $zero
+    addiu $sp, $sp, -48
+    addiu $t1, $zero, -8
+    and   $sp, $sp, $t1
+    lw    $ra, 36($sp)
+    lw    $gp, 32($sp)
+    lw    $t0, 40($sp)
+    lw    $s7, 44($sp)
+    addu  $sp, $t0, $zero
+    lw    $v1, 0x5b68($gp)
+    j     0x800345f8
+    nop
+
+/* Sub 0x08 (direct BGM play) handler stub, reached via the
+ * interpreter's subcommand table (entry 0x08 redirected by the
+ * candidate builder).  The native handler is a phase machine:
+ * it reports 0x5002 while the pair's VAB-side block-table entry
+ * is missing, 0x5004 while the SEQ-side entry is missing, and
+ * 0x5006 once both exist, and the script runs the load/apply
+ * subcommands for the missing phase between its calls.  With
+ * the applies diverted the entries never appear and the phase
+ * never advances (measured on v33: sub0E re-calling apply_b
+ * endlessly for the title pair).  This stub therefore diverts
+ * at the handler itself: in arrange mode for a payload pair it
+ * starts the stream via arrange_on_sub08 and returns 0x5006 at
+ * once, so the script skips the load/apply subcommands and
+ * reaches its wait/finalise tail (the wait is released by
+ * arrange_sub0d; the finalise's record search finds nothing).
+ * Every other case tail-jumps to the native handler with all
+ * registers untouched.  The operand byte (the pair, or the
+ * 0xFE/0xFF indirect forms) is read from the stream pointer
+ * cell exactly as the native handler does. */
+    .globl arrange_sub08
+arrange_sub08:
+    lui   $v0, 0x8010
+    lw    $v0, -0x23b8($v0)
+    lbu   $v1, 1($v0)
+    addiu $v0, $v1, -0xfe
+    beqz  $v0, .Lsub08_fe
+    nop
+    addiu $v0, $v1, -47
+    bgez  $v0, .Lsub08_native
+    nop
+    b     .Lsub08_call
+    nop
+.Lsub08_fe:
+    /* The 0xFE indirect form (the title and prologue BGM
+     * sequences use it): the native handler resolves the pair
+     * from the default-pair cell 0x800FD7FC as (cell - 0x100).
+     * Resolve it the same way and divert on the resolved pair;
+     * anything that does not resolve to a plain pair command
+     * stays native. */
+    lui   $v0, 0x8010
+    lw    $v0, -0x2804($v0)
+    addiu $v0, $v0, -0x100
+    andi  $v1, $v0, 0xff
+    srl   $v0, $v0, 8
+    addiu $v0, $v0, -0xff
+    bnez  $v0, .Lsub08_native
+    nop
+    addiu $v0, $v1, -47
+    bgez  $v0, .Lsub08_native
+    nop
+.Lsub08_call:
+    addiu $sp, $sp, -32
+    sw    $ra, 28($sp)
+    sw    $gp, 24($sp)
+    move  $a0, $v1
+    lui   $gp, %hi(0x8007B970)
+    addiu $gp, $gp, %lo(0x8007B970)
+    jal   arrange_on_sub08
+    nop
+    lw    $ra, 28($sp)
+    lw    $gp, 24($sp)
+    addiu $sp, $sp, 32
+    beqz  $v0, .Lsub08_native
+    nop
+    ori   $v0, $zero, 0x5006
+    jr    $ra
+    nop
+.Lsub08_native:
+    j     0x800c068c
+    nop
+
+/* Sub 0x0D ("wait for the driver") handler stub, reached via
+ * the interpreter's subcommand table (entry 0x0D redirected by
+ * the candidate builder).  The native handler polls the driver
+ * status (0x80034DD8) until it becomes non-zero; for a pair
+ * whose direct-path apply was diverted to the arrange stream,
+ * the native sequencer never starts, the status never changes,
+ * and the script waits forever -- while the arrange start
+ * machine, driven by the SEQ tick the script's own loop feeds,
+ * starves (measured on v33: start_ticks frozen, apply_diverts
+ * climbing as the sequence was re-run).  While the diverted
+ * pair's start is in flight (or it is the playing pair), this
+ * stub returns the handler's completion code 0xD001 at once;
+ * in every other case it tail-jumps to the native handler with
+ * all registers untouched.  State fields are read by absolute
+ * address (state base 0x80250800): direct_fake_pair +760,
+ * start_stage +704, start_pair +712, playing +20, cur_pair +8. */
+    .globl arrange_sub0d
+arrange_sub0d:
+    lui   $v0, 0x8025
+    lw    $v0, 0x0af8($v0)
+    bltz  $v0, .Lsub0d_native
+    nop
+    lui   $at, 0x8025
+    lw    $v1, 0x0ac0($at)
+    beqz  $v1, .Lsub0d_check_playing
+    nop
+    lw    $v1, 0x0ac8($at)
+    bne   $v1, $v0, .Lsub0d_native
+    nop
+    b     .Lsub0d_fake
+    nop
+.Lsub0d_check_playing:
+    lw    $v1, 0x0814($at)
+    addiu $v1, $v1, -1
+    bnez  $v1, .Lsub0d_native
+    nop
+    lw    $v1, 0x0808($at)
+    bne   $v1, $v0, .Lsub0d_native
+    nop
+.Lsub0d_fake:
+    ori   $v0, $zero, 0xd001
+    jr    $ra
+    nop
+.Lsub0d_native:
+    j     0x800c0bd0
+    nop
+
 /* Diagnostic veneer for the issue hook: full register/GP/stack
  * veneer mechanics but no C call (forces the native path).
  * Bisects the veneer mechanics against the C body's execution. */

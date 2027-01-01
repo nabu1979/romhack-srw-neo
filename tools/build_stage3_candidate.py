@@ -33,6 +33,33 @@ ISSUE_ADDR = 0x80034170
 STOP_ADDR = 0x800342D4
 DRIVER_INIT_ADDR = 0x80033F4C
 STEREO_SETTER_ADDR = 0x800432CC
+# v33 hook sites: the sound manager's two apply functions (the
+# event interpreter's direct BGM path applies through them) and
+# the command-queue drain (every queued stop, the sound test's
+# stop button included, is retired there).  Before-words are
+# the functions' first instructions, verified at build time.
+APPLY_B_ADDR = 0x80034B80
+APPLY_B_BEFORE = 0x27BDFFE8  # addiu $sp, $sp, -0x18
+APPLY_A_ADDR = 0x80034C2C
+APPLY_A_BEFORE = 0x27BDFFE0  # addiu $sp, $sp, -0x20
+DRAIN_ADDR = 0x800345F0
+DRAIN_BEFORE = 0x8F835B68    # lw $v1, 0x5b68($gp)
+# The event interpreter's subcommand table entry for sub 0x0D
+# (the "wait for the driver" command): redirected to a resident
+# stub that reports completion while a diverted direct-path
+# pair's arrange start is in flight (the native status it polls
+# can never become non-zero for a suppressed pair, which
+# deadlocked the script against the tick-driven start machine).
+SUB0D_TABLE_ADDR = 0x800F7D60
+SUB0D_TABLE_BEFORE = 0x800C0BD0
+# Same table, entry 0x08 (the direct BGM play handler): the
+# native handler's phase machine keys on the pair's block-table
+# entries, which the diverted applies never create, so the
+# script loops the load/apply phase forever.  The entry is
+# redirected to a resident stub that reports the completion
+# phase at once for arrange payload pairs.
+SUB08_TABLE_ADDR = 0x800F7D4C
+SUB08_TABLE_BEFORE = 0x800C068C
 # The two native sound setters themselves.  Their first words
 # are replaced with jumps to resident veneers that latch the
 # applied value when the caller is one of the game's
@@ -234,6 +261,16 @@ def generate_stage3(original, target, map_bytes, music_profile,
     stage3_patches = [
         (ISSUE_ADDR, DISPLACED_LW, _j(int(sym['arrange_hook_issue'], 16))),
         (STOP_ADDR, DISPLACED_LW, _j(int(sym['arrange_hook_stop'], 16))),
+        (APPLY_B_ADDR, APPLY_B_BEFORE,
+         _j(int(sym['arrange_hook_apply_b'], 16))),
+        (APPLY_A_ADDR, APPLY_A_BEFORE,
+         _j(int(sym['arrange_hook_apply_a'], 16))),
+        (DRAIN_ADDR, DRAIN_BEFORE,
+         _j(int(sym['arrange_hook_drain'], 16))),
+        (SUB0D_TABLE_ADDR, SUB0D_TABLE_BEFORE,
+         int(sym['arrange_sub0d'], 16)),
+        (SUB08_TABLE_ADDR, SUB08_TABLE_BEFORE,
+         int(sym['arrange_sub08'], 16)),
         (DRIVER_INIT_ADDR, JAL_DRIVER_INIT_OLD,
          _j(int(sym['arrange_hook_driver_init'], 16))),
         (LABEL_MONO_ADDR, LABEL_MONO_BEFORE, LABEL_ARRANGE_AFTER),
