@@ -50,6 +50,25 @@ DRAIN_BEFORE = 0x8F835B68    # lw $v1, 0x5b68($gp)
 # first instruction, verified at build time.
 DFC_ADDR = 0x80034DFC
 DFC_BEFORE = 0x27BDFFE8      # addiu $sp, $sp, -0x18
+# v37 hook sites: rec_stop (0x8003552C) and set_vol (0x80035854).
+# 2-word patches: entry+0 = j hook, entry+4 = addiu $sp, $sp, -0x18.
+REC_STOP_ADDR = 0x8003552C
+REC_STOP_BEFORE = 0x27BDFFE8      # addiu $sp, $sp, -0x18
+REC_STOP_NEXT_ADDR = 0x80035530
+REC_STOP_NEXT_BEFORE = 0xAFB00010 # sw $s0, 0x10($sp)
+SEQ_KEYON_ADDR = 0x80048028
+SEQ_KEYON_BEFORE = 0x27BDFEC0      # addiu $sp, $sp, -320
+SEQ_KEYON_NEXT_ADDR = 0x8004802C
+SEQ_KEYON_NEXT_BEFORE = 0x00801821 # move $v1, $a0
+# v39 hook sites: XA voice playback entry points (2-way CD mutex).
+XA_A_ADDR = 0x80033524
+XA_A_BEFORE = 0x27BDFFE0          # addiu $sp, $sp, -0x20
+XA_B_ADDR = 0x8003359C
+XA_B_BEFORE = 0x27BDFFE0          # addiu $sp, $sp, -0x20
+# v39g hook site: native cd_prepare (0x80032C0C) 2-way CD mutex (1-word patch;
+# 0x80032C10 addiu $sp, $sp, -296 runs in the delay slot).
+CD_PREPARE_ADDR = 0x80032C0C
+CD_PREPARE_BEFORE = 0x8C42E2D0    # lw $v0, -7472($v0)
 # The event interpreter's subcommand table entry for sub 0x0D
 # (the "wait for the driver" command): redirected to a resident
 # stub that reports completion while a diverted direct-path
@@ -233,6 +252,37 @@ def generate_stage3(original, target, map_bytes, music_profile,
     extension.extend(bytes((-len(extension)) % 16))
     arrange_init = int(arep['symbols']['arrange_init'], 16)
 
+    # --- GPU_type (0x800612A0) guard extension: accept 0 (1MB) or 3 (2MB) ---
+    # SLPS_005.50 libgpu takes identical 10/11-bit retail paths for GPU_type 0
+    # and 3 (only pre-retail types 1 and 2 use 12-bit encoding); VRAM geometry
+    # (1024x512 at 0x800612A4/A6) is unchanged. Accept 0 or 3, reject all else.
+    ng = c['normal_guard']
+    ng_off = ng['base'] - layout.CODE
+    ng_raw = core[ng_off:ng_off + ng['bytes']]
+    ng_words = struct.unpack('<%dI' % (len(ng_raw) // 4), ng_raw)
+    gtype_sig = (0x3c0f8006, 0x35ef12a0, 0x91e80000, 0x00000000, 0x240f0000)
+    gtype_hits = [i for i in range(len(ng_words) - 6)
+                  if ng_words[i:i + 5] == gtype_sig]
+    need(len(gtype_hits) == 1, 'unique GPU_type check in normal_guard')
+    gi = gtype_hits[0]
+    gtype_patch_addr = ng['base'] + (gi + 4) * 4
+    gtype_bne_word = ng_words[gi + 5]
+    need((gtype_bne_word >> 16) == 0x150f, 'GPU_type bne $t0, $t7, reject')
+    gtype_reject_addr = ng['labels']['reject']
+    gtype_resume_addr = ng['base'] + (gi + 7) * 4
+    gtype_stub_base = scatter.BASE + len(extension)
+    ga = loader.Asm(gtype_stub_base)
+    ga.b(4, 't0', 'zero', 'ok')
+    ga.i(9, 't7', 'zero', 3, 'addiu')
+    ga.b(4, 't0', 't7', 'ok')
+    ga.emit(_j(gtype_reject_addr), 'j normal_guard reject')
+    ga.nop()
+    ga.label('ok')
+    ga.emit(_j(gtype_resume_addr), 'j normal_guard resume')
+    ga.nop()
+    extension.extend(ga.finish())
+    extension.extend(bytes((-len(extension)) % 16))
+
     init, ia = base_integration.initializer(
         scatter.BASE + len(extension), meta['init_entry'],
         pm['adapter_entries']['init'], arrange_init)
@@ -249,6 +299,8 @@ def generate_stage3(original, target, map_bytes, music_profile,
                  if struct.unpack_from('<I', part, i)[0] == old_call]
     need(len(locations) == 1, 'unique prior asset-addon callback')
     edits.append((master['base'] + locations[0], old_call, new_call))
+    edits.append((gtype_patch_addr, 0x240f0000, _j(gtype_stub_base)))
+    edits.append((gtype_patch_addr + 4, gtype_bne_word, 0x00000000))
     sm = scatter.build(core, baseline[65536:], extension, edits)
     image = base_integration.replace_core_words(core, edits) + \
         baseline[65536:] + extension
@@ -268,16 +320,22 @@ def generate_stage3(original, target, map_bytes, music_profile,
     stage3_patches = [
         (ISSUE_ADDR, DISPLACED_LW, _j(int(sym['arrange_hook_issue'], 16))),
         (STOP_ADDR, DISPLACED_LW, _j(int(sym['arrange_hook_stop'], 16))),
-        (APPLY_B_ADDR, APPLY_B_BEFORE,
-         _j(int(sym['arrange_hook_apply_b'], 16))),
-        (APPLY_A_ADDR, APPLY_A_BEFORE,
-         _j(int(sym['arrange_hook_apply_a'], 16))),
-        (DRAIN_ADDR, DRAIN_BEFORE,
-         _j(int(sym['arrange_hook_drain'], 16))),
         (DFC_ADDR, DFC_BEFORE,
          _j(int(sym['arrange_hook_dfc'], 16))),
-        (SUB0D_TABLE_ADDR, SUB0D_TABLE_BEFORE,
-         int(sym['arrange_sub0d'], 16)),
+        (REC_STOP_ADDR, REC_STOP_BEFORE,
+         _j(int(sym['arrange_hook_rec_stop'], 16))),
+        (REC_STOP_NEXT_ADDR, REC_STOP_NEXT_BEFORE,
+         REC_STOP_BEFORE),
+        (SEQ_KEYON_ADDR, SEQ_KEYON_BEFORE,
+         _j(int(sym['arrange_hook_seq_keyon'], 16))),
+        (SEQ_KEYON_NEXT_ADDR, SEQ_KEYON_NEXT_BEFORE,
+         SEQ_KEYON_BEFORE),
+        (XA_A_ADDR, XA_A_BEFORE,
+         _j(int(sym['arrange_hook_xa_a'], 16))),
+        (XA_B_ADDR, XA_B_BEFORE,
+         _j(int(sym['arrange_hook_xa_b'], 16))),
+        (CD_PREPARE_ADDR, CD_PREPARE_BEFORE,
+         _j(int(sym['arrange_hook_cd_prepare'], 16))),
         (DRIVER_INIT_ADDR, JAL_DRIVER_INIT_OLD,
          _j(int(sym['arrange_hook_driver_init'], 16))),
         (LABEL_MONO_ADDR, LABEL_MONO_BEFORE, LABEL_ARRANGE_AFTER),
