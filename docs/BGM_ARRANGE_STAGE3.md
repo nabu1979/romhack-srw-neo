@@ -2072,3 +2072,53 @@ v36 までの未達要件（サウンドテスト■停止、敵フェイズの�
 - `v38.chd`：402,352,061 bytes、`chdman verify` 合格、SHA-256 `604c85c8740b971cad0ab8acec2221043a43440431b023d8179f31830ecdfda0`
 - `SRW_NEW_STAGE3_v38_CHD.zip`（無圧縮ZIP）：SHA-256 `2ab4a4de6da1ed829c4f596ef5469e5b064d57a4843c4620dd4307298905dd35`
 - 分割ZIP（各 <95 MB、結合後SHA-256一致確認済み）：`SRW_NEW_STAGE3_v38_CHD.zip.001..005` + `PARTS_SHA256.txt` + `SHA256SUMS.txt`
+
+
+---
+
+## 24. v39：XA音声・同期CD読込の完全2方向排他（合体デモ暗転ノイズ／Turn 2 MAP/ANIME.DAT破損修正）と戦闘スキップ条件の確定（2027-01-02）
+
+### 24.1 v38 本人試用報告と根本原因
+
+2027-01-02 の v38 本人試用で、原曲重なり解消が確認された一方、以下の2件が報告された：
+1. **合体デモ（第1話・ボルテスV）**：スキップ（v015 の自動 `voltes_scene2_cut`）後のボイス（`0x0045`「ファァイブッ！！」）が流れず、デモ終了後に暗転のままノイズが鳴り続けて復帰しない。
+2. **戦闘スキップ**：確認画面で□を押しても戦闘スキップが機能していないように見える。
+
+DuckStation + GDB 実走（v015 基準比較含む）により、以下3つの原因を100%特定した：
+
+1. **XA 音声再生とアレンジ CD ストリームの衝突（合体デモ暗転ノイズ）**：
+   - `native_cd_busy()` の監視マスクが `0x800FE2D0` の `0x200` のみで、XA 再生フラグ `0x1C0`（bit 6/7/8）を見ていなかった。さらに `cd_pump` が `libcd` の `CdReadyCallback` にセットした `cb_read`（`0x8004E0F8`）が、アレンジ停止後も `0x8005B924` / `0x8005BC60` に残留し、XA 音声開始時にゾンビコールバックとして誤動作していた。
+2. **同期ネイティブ CD 読込 `0x80032A18` との 2 方向排他漏れ（Turn 1 敵フェイズ直後の `MAP/ANIME.DAT` 破損→Turn 2 戦闘確認クラッシュ）**：
+   - `0x80032A18` は `0x800785EC` を参照するのみで `0x800FE2D0 & 0x200` を見ずに `cd_prepare`（`0x80032C08`）→`cd_pump`（`0x80032DA0`）を呼ぶ。アレンジ側の `S->cd_busy == 1` と重なると `cd_wait` 内の `arrange_tick()` が同一 `libcd` チャネルへ割り込み、`MAP/ANIME.DAT`（64 KiB）が 7 セクタ（`0x3800`B）で打ち切られて `0x8017B800` 以降がゴミ化し、Turn 2 ターゲット確定時に `0x8014D504` で DBE クラッシュを起こしていた（v015／v39 ノーマルでは未発生）。
+3. **戦闘スキップ未発動の原因（v015 共通仕様・設定条件）**：
+   - DuckStation の **`VRAMSize = 2MB`** 設定下では、PS1 SDK `ResetGraph(0)` が `0x800612A0`（`GPU_type`）へ `3` を書き込む。v015 の `map_normal_presentation_guard`（`tools/map_normal_presentation_guard.py:107`）は安全ガードとして `*(uint8_t*)0x800612A0 == 0`（標準 1MB VRAM）を要求するため、`VRAMSize = 2MB` では **v015・v39 ともに** `normal_admit` が拒否して通常 3D 戦闘へフォールバックする。
+   - `0x800612A0 == 0`（標準 **1MB VRAM**）では、Turn 2 戦闘確認（獣士バイザンガ vs ボルテスV）で□単独押下により v015・v39 アレンジ・v39 ノーマルのすべてで F 風マップ戦闘スキップ（ダメージ表示・HP ゲージ・反撃・マップ復帰）が同一に動作することを確認した。
+   - あわせて攻撃側□の受付条件（`docs/PLAYER_SQUARE_ACCEPTANCE_TIMING.md`）：最終確認画面（戦闘曲準備完了後）で**一度全ボタンを離してから□を単独で押す**必要があり、攻撃側□は元仕様どおり決定 SE が鳴らない（反撃側□は SE1 が鳴る）。
+
+### 24.2 v39 の修正内容
+
+- `driver/arrange/arrange.c`・`driver/arrange/arrange.h`・`driver/arrange/arrange_entry.S`：
+  1. `native_cd_busy()` の監視マスクを `0x0200` → `0x03C0`（`cd_pump` 0x200 | XA 0x1C0）へ拡張し、`clear_stale_cd_ready_cb()` で `0x8005B924` / `0x8005BC60` の残留 `cb_read`（`0x8004E0F8`）を確実にクリア。
+  2. XA 開始フック（`0x80033524`・`0x8003359C` → `arrange_on_xa_enter`）を追加し、XA 音声開始前にアレンジ側 CD 読込を同期ドレイン＆コールバック清掃。
+  3. **2 方向 CD ミューテックス**として `cd_prepare`（`0x80032C0C`、遅延スロット `addiu $sp, $sp, -296` 維持）に 1 語フック `arrange_hook_cd_prepare` → `arrange_on_cd_prepare(req_ptr)` を追加。ネイティブ読込（`req_ptr != S->cd_req`）開始時に `g_native_cd_hold = 1` とし、アレンジの未完了リードを `cd_service(1)` で同期ドレイン＋`clear_stale_cd_ready_cb()`＋`0x800FE2D0 |= 0x200` を即設定して競合を完全遮断。
+- `tools/build_stage3_candidate.py`・`tools/resident_loader.py`：
+  - 上記 3 フック（`0x80033524`, `0x8003359C`, `0x80032C0C`）をパッチテーブルへ登録し、`resident_loader.py` のパッチ上限アサーションを `<= 40` → `<= 48`（現在 41 パッチ、`NEWBOOT.EXE` は 4096B 枠内）へ更新。
+
+### 24.3 検証結果（ヘッドレス DuckStation + GDB）
+
+| 検証項目 | 結果 |
+|---|---|
+| 合体デモ（アレンジ、自動 `voltes_scene2_cut`） | **PASS**：`0x0045` 再生・完了後、暗転ノイズなし・マップ1復帰（`0xff10`, `play=1 pair=16`, `underruns=0, cd_errors=0`） |
+| 合体デモ（ノーマル） | **PASS**：`0x0045` 再生・マップ1復帰（`0xff10`, `underruns=0, cd_errors=0`） |
+| 合体デモ（アレンジ＋t=8s Start 押下） | **PASS**：`saw_45=True, xa_after_45=True, map_ok=True`、`underruns=0, cd_errors=0` |
+| Turn 1 敵フェイズ→Turn 2 戦闘確認（アレンジ、`MAP/ANIME.DAT` 監視） | **PASS**：`0x8017B800 = 46875b2ec9af42a0`, `blk1 = 0x252` を完全維持、DBE なし |
+| 戦闘スキップ（Turn 2 獣士バイザンガ vs ボルテスV、`VRAM 1MB` / `0x800612A0=0`） | **PASS**：v015・v39 アレンジ・v39 ノーマルすべてで `VALID=1, MAGIC=NRP1`、F 風マップ戦闘（-498 / 反撃 -321 / HP ゲージ）→マップ復帰を確認 |
+| SPU 回帰（タイトルノーマル／オプション切替／サウンドテスト再生＆■停止／タイトルアレンジ／プロローグ） | **PASS**：アレンジ中は全サンプル `BGM_VOICES = 0`、■停止で即時 `play=0, recs=[], svm=24`、`underruns=0, cd_errors=0` |
+
+### 24.4 配布成果物（v39）
+
+- 保存先（Google Drive）：`Projects/romhack-srw-neo/agent-work/SRW_NEW_STAGE3_v39_20270102`（[フォルダ](https://drive.google.com/drive/folders/16jHfIKImKN64RRFYF2m6kOfRLyamOmf9)）
+- `SRW_NEW_STAGE3_v39.chd`：402,352,377 bytes、`chdman verify` 合格、SHA-256 `10f6f0ed6ea58c62423b1806f7ee7d01dfc5d15fc1d15fa2f2e8b935baac3e22`
+- `SRW_NEW_STAGE3_v39.zip`（無圧縮 ZIP、402,352,501 bytes）：SHA-256 `69622df025d940252935b2e59390573c177c4f0e4d14e496a9677230c9178792`
+- 分割 ZIP（各 70 MiB、全 6 パート）：`SRW_NEW_STAGE3_v39.zip.001`〜`.006` + `SHA256SUMS`
+- **試用時の推奨設定（DuckStation）**：RAM `8MB` または `16MB`、**VRAM `1MB`（デフォルトのまま）**（`2MB` にすると v015 戦闘スキップの安全ガード `0x800612A0 == 0` が通常戦闘へフォールバックします）。

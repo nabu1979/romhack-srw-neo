@@ -49,7 +49,7 @@
 #define ARRANGE_SYS_STRUCT 0x800FE9FCu
 #define ARRANGE_FS_BUSY_WORD 0x800785ECu
 #define ARRANGE_CD_PUMP_FLAG_WORD 0x800FE2D0u
-#define ARRANGE_CD_PUMP_BUSY_BIT 0x00000200u
+#define ARRANGE_CD_PUMP_BUSY_BIT 0x000003C0u /* 0x200 cd_pump | 0x1C0 XA voice */
 #define ARRANGE_SVM_MAX_VOICE 0x80081490u
 
 #define NATIVE_ISSUE 0x80034170u
@@ -208,6 +208,8 @@ uint32_t arrange_on_sub08(uint32_t pair);
 uint32_t arrange_on_drain(void);
 void arrange_on_rec_stop(uint32_t rec_addr);
 uint32_t arrange_on_seq_keyon(uint32_t seq_sep_no);
+void arrange_on_xa_enter(void);
+void arrange_on_cd_prepare(uint32_t req_ptr);
 void arrange_on_apply(uint32_t arrange);
 void arrange_on_driver_init(void);
 void arrange_tick(void);

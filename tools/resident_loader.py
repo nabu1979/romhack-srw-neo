@@ -132,7 +132,7 @@ def make_contract(target, expected_sha, aux, patches, aux_base, reserved_end, in
     for i,(start,end) in enumerate(data):
         need(0x80220000<=start<end<=0x80800000 and start%4==end%4==0, 'Explicit bounded data ownership')
         need(i==0 or data[i-1][1]<=start, 'Non-overlapping data ranges')
-    need(1<=len(out)<=40 and len(set(p[0]for p in out))==len(out),'Bounded unique patch set')
+    need(1<=len(out)<=48 and len(set(p[0]for p in out))==len(out),'Bounded unique patch set')
     chunks=[dict(offset=i,size=len(aux[i:i+0x8000]),crc=zlib.crc32(aux[i:i+0x8000])) for i in range(0,len(aux),0x8000)]
     if scatter_manifest is not None:
         need(init_entry is not None,'Scatter requires explicit initializer')

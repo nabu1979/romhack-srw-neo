@@ -60,6 +60,15 @@ SEQ_KEYON_ADDR = 0x80048028
 SEQ_KEYON_BEFORE = 0x27BDFEC0      # addiu $sp, $sp, -320
 SEQ_KEYON_NEXT_ADDR = 0x8004802C
 SEQ_KEYON_NEXT_BEFORE = 0x00801821 # move $v1, $a0
+# v39 hook sites: XA voice playback entry points (2-way CD mutex).
+XA_A_ADDR = 0x80033524
+XA_A_BEFORE = 0x27BDFFE0          # addiu $sp, $sp, -0x20
+XA_B_ADDR = 0x8003359C
+XA_B_BEFORE = 0x27BDFFE0          # addiu $sp, $sp, -0x20
+# v39g hook site: native cd_prepare (0x80032C0C) 2-way CD mutex (1-word patch;
+# 0x80032C10 addiu $sp, $sp, -296 runs in the delay slot).
+CD_PREPARE_ADDR = 0x80032C0C
+CD_PREPARE_BEFORE = 0x8C42E2D0    # lw $v0, -7472($v0)
 # The event interpreter's subcommand table entry for sub 0x0D
 # (the "wait for the driver" command): redirected to a resident
 # stub that reports completion while a diverted direct-path
@@ -288,6 +297,12 @@ def generate_stage3(original, target, map_bytes, music_profile,
          _j(int(sym['arrange_hook_seq_keyon'], 16))),
         (SEQ_KEYON_NEXT_ADDR, SEQ_KEYON_NEXT_BEFORE,
          SEQ_KEYON_BEFORE),
+        (XA_A_ADDR, XA_A_BEFORE,
+         _j(int(sym['arrange_hook_xa_a'], 16))),
+        (XA_B_ADDR, XA_B_BEFORE,
+         _j(int(sym['arrange_hook_xa_b'], 16))),
+        (CD_PREPARE_ADDR, CD_PREPARE_BEFORE,
+         _j(int(sym['arrange_hook_cd_prepare'], 16))),
         (DRIVER_INIT_ADDR, JAL_DRIVER_INIT_OLD,
          _j(int(sym['arrange_hook_driver_init'], 16))),
         (LABEL_MONO_ADDR, LABEL_MONO_BEFORE, LABEL_ARRANGE_AFTER),

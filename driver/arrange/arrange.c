@@ -295,12 +295,19 @@ static int slot_tagged(uint32_t src_slot)
 
 /* Start an async read of `slots` slot pairs beginning at source
  * slot src_slot into the window.  Caller clamps the geometry. */
-/* True whenever either the high-level FS busy word (0x800785EC) OR
- * the low-level cd_pump active flag (0x800FE2D0 bit 0x200) is set.
- * Checking both prevents our CD reads from ever racing direct
- * cd_pump callers (Title/Prologue/Map/Battle/Enemy-comment loads). */
+/* True whenever any native CD or XA voice activity is in flight:
+ *   - 0x800785EC (high-level FS busy word)
+ *   - 0x800FE2D0 & 0x03C0 (0x200 cd_pump | 0x1C0 XA voice streaming)
+ *   - *(int32_t *)0x8005BC4C > 0 (CdReadSync remaining sectors)
+ * Checking 0x1C0 prevents arrange CD fills from interrupting XA voice
+ * streams (e.g. Voltes V fusion demo / combat voices) and wedging the
+ * demo's XA completion wait on blackout. */
+static volatile uint32_t g_native_cd_hold;
+
 static int native_cd_busy(void)
 {
+    if (g_native_cd_hold)
+        return 1;
     if (*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD)
         return 1;
     if ((*(volatile uint32_t *)(uintptr_t)ARRANGE_CD_PUMP_FLAG_WORD) &
@@ -328,6 +335,29 @@ static void cd_start(uint32_t src_slot, uint32_t slots)
 
 /* Pump the active request once (or to completion when wait_all).
  * Returns 1 when no request is active or it has completed. */
+/* v39: libcd's CdRead (0x8004E4F4) saves the current CdReadyCallback
+ * (0x8005B924) into 0x8005BC60 and installs cb_read (0x8004E0F8).
+ * When cd_pump retries a CdRead after a ReadSpeedup sector drop while
+ * cb_read is still active, CdRead saves cb_read into 0x8005BC60, so
+ * cb_read "restores" itself forever.  Later, when XA_play_B plays an
+ * XA stream containing a Submode=0x00 sector (e.g. Voltes V fusion
+ * demo LBA 47628), INT1 invokes the zombie cb_read which sees
+ * remaining==0 and issues CdlPause, deadlocking the XA stream.
+ * Scrub any dangling cb_read whenever our read finishes or XA starts. */
+#define LIBCD_READY_CB_ADDR  0x8005B924u
+#define LIBCD_SAVED_READY_CB 0x8005BC60u
+#define LIBCD_CB_READ_ADDR   0x8004E0F8u
+
+static void clear_stale_cd_ready_cb(void)
+{
+    volatile uint32_t *cur =
+        (volatile uint32_t *)(uintptr_t)LIBCD_READY_CB_ADDR;
+    volatile uint32_t *sav =
+        (volatile uint32_t *)(uintptr_t)LIBCD_SAVED_READY_CB;
+    if (*cur == LIBCD_CB_READ_ADDR) *cur = 0;
+    if (*sav == LIBCD_CB_READ_ADDR) *sav = 0;
+}
+
 static int cd_service(int wait_all)
 {
     uint32_t guard = 0;
@@ -343,6 +373,7 @@ static int cd_service(int wait_all)
                 S->tags[(S->cd_src_slot + i) % ARRANGE_WINDOW_SLOTS] =
                     S->cd_src_slot + i + 1u;
             S->cd_busy = 0;
+            clear_stale_cd_ready_cb();
             return 1;
         }
         if (!wait_all) return 0;
@@ -350,6 +381,7 @@ static int cd_service(int wait_all)
         if (++guard > 200000u) {
             S->cd_errors++;
             S->cd_busy = 0;
+            clear_stale_cd_ready_cb();
             return 0;
         }
     }
@@ -1022,6 +1054,41 @@ void arrange_on_rec_stop(uint32_t rec_addr)
     }
 }
 
+/* v39: 2-way XA/CD mutex -- drain any in-flight arrange CdRead
+ * synchronously before the game's XA voice routines (0x80033524 /
+ * 0x8003359C) send CdlSetfilter / CdlSetmode(0xC8) / CdReadyCallback. */
+void arrange_on_xa_enter(void)
+{
+    if (S->magic != MAGIC) return;
+    g_native_cd_hold = 1;
+    if (S->cd_busy) {
+        cd_service(1);
+    }
+    clear_stale_cd_ready_cb();
+    g_native_cd_hold = 0;
+}
+
+/* v39g: 2-way CD mutex for all native file reads (cd_prepare 0x80032C08).
+ * Synchronous native reads (e.g. 0x80032A18 -> MAP/ANIME.DAT reload after
+ * Enemy Phase banner) do not set 0x800785EC and do not check 0x800FE2D0&0x200;
+ * if an arrange CdRead is already in flight (S->cd_busy==1), arrange_tick()
+ * inside cd_wait() interleaves cd_pump(S->cd_req) on the single libcd channel,
+ * truncating MAP/ANIME.DAT at sector 7 (0x3800) and crashing battle entry.
+ * Drain S->cd_busy to completion before native cd_prepare runs, and set bit
+ * 0x200 immediately so arrange_tick cannot start a new read before cd_pump. */
+void arrange_on_cd_prepare(uint32_t req_ptr)
+{
+    if (S->magic != MAGIC) return;
+    if (req_ptr == (uint32_t)(uintptr_t)S->cd_req) return;
+    g_native_cd_hold = 1;
+    if (S->cd_busy) {
+        cd_service(1);
+    }
+    clear_stale_cd_ready_cb();
+    *(volatile uint32_t *)(uintptr_t)ARRANGE_CD_PUMP_FLAG_WORD |= 0x200u;
+    g_native_cd_hold = 0;
+}
+
 /* ---- v33: stop observation at the command-queue drain ----
  * Every queued sound command -- the sound test's stop button
  * included -- is retired by the manager's drain function
@@ -1250,6 +1317,7 @@ uint32_t arrange_init(void)
     { volatile uint32_t *cr = (volatile uint32_t *)(uintptr_t)0x80250BC4u;
       for (i = 0; i < 17; i++) cr[i] = 0; }
 #endif
+    g_native_cd_hold = 0;
     mem_zero(S, sizeof *S);
     S->magic = MAGIC;
     S->mode = MODE_NORMAL;

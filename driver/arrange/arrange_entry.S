@@ -754,3 +754,124 @@ arrange_hook_seq_keyon:
     addiu $sp, $sp, 320
     jr    $ra
     nop
+
+/* v39: 2-way XA/CD mutex trampolines at 0x80033524 (XA_play_A) and
+ * 0x8003359C (XA_play_B).  Delay slots (0x80033528: ori $v0, 5 and
+ * 0x800335A0: andi $v1, $a3, 0xff) run before entering the veneer,
+ * so $v0/$v1 are saved alongside $a0..$a3 before switching to
+ * arrange_drain_stack_top and draining S->cd_busy. */
+    .globl arrange_hook_xa_a
+arrange_hook_xa_a:
+    addu  $t0, $sp, $zero
+    addiu $sp, $sp, -56
+    addiu $t1, $zero, -8
+    and   $sp, $sp, $t1
+    sw    $s7, 52($sp)
+    sw    $t0, 48($sp)
+    sw    $ra, 44($sp)
+    sw    $gp, 40($sp)
+    sw    $a0, 36($sp)
+    sw    $a1, 32($sp)
+    sw    $a2, 28($sp)
+    sw    $a3, 24($sp)
+    sw    $v0, 20($sp)
+    sw    $v1, 16($sp)
+    addu  $s7, $sp, $zero
+    lui   $gp, GAME_GP_HI
+    addiu $gp, $gp, GAME_GP_LO
+    lw    $sp, arrange_drain_stack_top
+    jal   arrange_on_xa_enter
+    nop
+    addu  $sp, $s7, $zero
+    lw    $v1, 16($sp)
+    lw    $v0, 20($sp)
+    lw    $a3, 24($sp)
+    lw    $a2, 28($sp)
+    lw    $a1, 32($sp)
+    lw    $a0, 36($sp)
+    lw    $gp, 40($sp)
+    lw    $ra, 44($sp)
+    lw    $t0, 48($sp)
+    lw    $s7, 52($sp)
+    addu  $sp, $t0, $zero
+    addiu $sp, $sp, -0x20
+    j     0x8003352c
+    nop
+
+    .globl arrange_hook_xa_b
+arrange_hook_xa_b:
+    addu  $t0, $sp, $zero
+    addiu $sp, $sp, -56
+    addiu $t1, $zero, -8
+    and   $sp, $sp, $t1
+    sw    $s7, 52($sp)
+    sw    $t0, 48($sp)
+    sw    $ra, 44($sp)
+    sw    $gp, 40($sp)
+    sw    $a0, 36($sp)
+    sw    $a1, 32($sp)
+    sw    $a2, 28($sp)
+    sw    $a3, 24($sp)
+    sw    $v0, 20($sp)
+    sw    $v1, 16($sp)
+    addu  $s7, $sp, $zero
+    lui   $gp, GAME_GP_HI
+    addiu $gp, $gp, GAME_GP_LO
+    lw    $sp, arrange_drain_stack_top
+    jal   arrange_on_xa_enter
+    nop
+    addu  $sp, $s7, $zero
+    lw    $v1, 16($sp)
+    lw    $v0, 20($sp)
+    lw    $a3, 24($sp)
+    lw    $a2, 28($sp)
+    lw    $a1, 32($sp)
+    lw    $a0, 36($sp)
+    lw    $gp, 40($sp)
+    lw    $ra, 44($sp)
+    lw    $t0, 48($sp)
+    lw    $s7, 52($sp)
+    addu  $sp, $t0, $zero
+    addiu $sp, $sp, -0x20
+    j     0x800335a4
+    nop
+
+/* v39g: 2-way CD mutex trampoline at 0x80032C08 (native cd_prepare).
+ * Patch replaces 0x80032C08 (lui $v0, 0x8010) with j arrange_hook_cd_prepare
+ * and 0x80032C0C (lw $v0, -7472($v0)) with nop.  5th arg req_ptr is at
+ * 16($sp) of the caller's stack. */
+    .globl arrange_hook_cd_prepare
+arrange_hook_cd_prepare:
+    addu  $t0, $sp, $zero
+    addiu $sp, $sp, -48
+    addiu $t1, $zero, -8
+    and   $sp, $sp, $t1
+    sw    $s7, 44($sp)
+    sw    $t0, 40($sp)
+    sw    $ra, 36($sp)
+    sw    $gp, 32($sp)
+    sw    $a0, 28($sp)
+    sw    $a1, 24($sp)
+    sw    $a2, 20($sp)
+    sw    $a3, 16($sp)
+    addu  $s7, $sp, $zero
+    lw    $a0, 312($t0)
+    lui   $gp, GAME_GP_HI
+    addiu $gp, $gp, GAME_GP_LO
+    lw    $sp, arrange_drain_stack_top
+    jal   arrange_on_cd_prepare
+    nop
+    addu  $sp, $s7, $zero
+    lw    $a3, 16($sp)
+    lw    $a2, 20($sp)
+    lw    $a1, 24($sp)
+    lw    $a0, 28($sp)
+    lw    $gp, 32($sp)
+    lw    $ra, 36($sp)
+    lw    $t0, 40($sp)
+    lw    $s7, 44($sp)
+    addu  $sp, $t0, $zero
+    lui   $v0, 0x8010
+    lw    $v0, -7472($v0)
+    j     0x80032c14
+    nop
