@@ -1958,3 +1958,167 @@ code=9）までをフレーム数で測り、描画は各場面の
   （敵コメントの文字化け）：いずれも本報告で初めて出た
   新規の観測として立てる。本書の既存記録に同種の観測は
   ない。
+
+
+---
+
+## 22. v37：影レコード統一モデル・CD排他強化・原作ベースライン対照検証（2027-01-02）
+
+### 22.1 変更概要
+
+v36 までの未達要件（サウンドテスト■停止、敵フェイズのソフトロック、マップタイトル開始遅延）と §21 の本人報告（曲崩れ・合体デモ・敵コメント文字化け・敵フェイズフリーズ）に対し、v37 ではドライバ構造を**影レコード統一モデル**へ刷新した。
+
+変更ファイル：
+- `driver/arrange/arrange.h`
+- `driver/arrange/arrange.c`
+- `driver/arrange/arrange_entry.S`
+- `tools/build_stage3_candidate.py`
+
+主な技術変更：
+1. **影レコード方式（`snd_dfc` 統一開始＋`SpuVmKeyOn` SEQ専用ミュート＋`rec_stop` 統一停止）**
+   - `native_issue`（`0x80034170`）、`native_stop`（`0x800342D4`）、`apply_a`（`0x80034C2C`）、`apply_b`（`0x80034B80`）、`drain`（`0x800345F0`）、`sub0d`（`0x800F7D60`）の抑止をすべて撤廃し、`0x80081C18`（32×28 B）上の native サウンドレコードを100%原作通り生成・更新・退役させる。
+   - `SLPS_005.50` 内で `SsSeqPlay`（`0x800426E0`）の唯一の発行元である `snd_dfc`（`0x80034DFC`）を開始フックとし、アレンジ再生を開始しつつ `1` を返して native 影レコードを正常起動させる。
+   - `_SsNoteOn`（`0x8003F230 / 284 / 2E4`）専用呼び出し先である `SpuVmKeyOn`（`0x80048E84`）をスタック切替ラッパ `arrange_hook_seq_keyon` でフックし、影レコードの SEQ ノート発音のみを抑止する（SE 発音や `SsSeqSetVol` / `SsSeqGetVol` / `SsSeqSetDecrescendo` は100%原作通り動作）。
+   - アレンジ起動・再生中のみ `libsnd` の `_svm_max_voice`（`0x80081490`）を `22` に制限して SPU ボイス 22/23 を排他予約し、`hard_stop()` で `24` へ復帰させる。
+   - `rec_stop`（`0x8003552C`）をスタック切替ラッパ `arrange_hook_rec_stop` でフックし、サウンドテスト■停止・`stop_by_id`・`drain`・シーン切替・デモ遷移を単一経路で捕捉して `hard_stop()` を実行する。
+2. **ハードウェア CD 排他制御（`native_cd_busy()`）**
+   - `0x800785EC`（`ARRANGE_FS_BUSY_WORD`）に加え、`cd_pump`（`0x80032DA0`）の排他ビット `0x800FE2D0 & 0x200` と `CdReadSync`（`0x8004E5FC`）の残セクタ数 `*(int32_t *)0x8005BC4C > 0` の3系統をすべて監視し、native CD 読み込み中（会話・イベントデータ・戦闘コメント素材等）の割り込み競合を防止した。
+   - ヘッダ読込前に `HDRBUF[0]` をゼロ初期化し、一過性の不一致時は即放棄せず 15 tick バックオフで再試行する。
+3. **開始遅延の短縮**
+   - `ARRANGE_HEAD_SLOTS` を `16` → `4`（64 KiB = SPUリング1周分）へ縮小、FSアイドル待機を `20` → `6` tick（0.10秒）へ短縮。
+   - 60 tick の描画セトル待機をタイトル（`pair 32`）専用に限定し、マップ1（`pair 16`）・プロローグ（`pair 34`）・警告/発進（`pair 12`）・戦闘曲等はセトル `0` とした。
+
+### 22.2 原作（未改変CHD）ベースライン実測（プロローグ→サブタイトル→合体デモ→操作開始）
+
+本人の要請（2027-01-02 10:41）に基づき、未改変の原作 CHD（`Shin Super Robot Taisen (JP).chd`）をヘッドレス DuckStation + GDB（RAM 16MB / VRAM 2MB / CD 10x）で NEW GAME から操作開始まで自動走行し、`0x80081C18` サウンドレコード・SPUCNT（XA有効ビット）・画面遷移のタイムラインを記録した（基準フレーム `frame0 = 657`、60 Hz）。
+
+| 経過フレーム (秒) | 画面・区間 | native BGM / SE イベント | XA (`SPUCNT bit0`) |
+|---|---|---|---|
+| `+43f (0.72s)` | NEW GAME 選択 | タイトル `0xff20`（`pair 32`）フェード開始 → `+70f (1.17s)` 停止 | 0 |
+| `+221f (3.68s)` | プロローグ開始 | プロローグ `0xff22`（`pair 34`）開始 | 0 |
+| `+1413f..+1714f` | プロローグ中盤 | SE `0x007d / 0x007f / 0x007e` 発行 | 0 |
+| `+2190f (36.50s)` | プロローグ終了 | `0xff22` 停止 | 0 |
+| `+2218f (36.97s)` | 第1話タイトル／マップ導入 | マップ1 `0xff10`（`pair 16`）開始 → `+2283f (38.05s)` 停止（65f間） | 0 |
+| `+2311f (38.52s)` | 敵襲来・ボルテスV出撃会話 | 警告/発進 `0xff0c`（`pair 12`）開始、SE `0x00ac` ×5 | 0 |
+| `+4242f (70.70s)` | 合体デモ突入（「レェェッツ！」「ボルトイン！」） | `0xff0c` 停止 | 0 |
+| `+4371f (72.85s)` | ボルテスV合体デモ本編 | `0xff0c` 再開、合体SE `0x0050 / 0x002f` 発行 | 0 |
+| 以降 | 合体完了→プレイヤー操作開始 | `0xff0c` 停止 → マップ1 `0xff10`（`pair 16`）開始 | 0 |
+
+特記：
+- この全区間で XA 音声（`SPUCNT bit0`）は一度も有効化されなかった（`0` のまま）。
+- 第1話サブタイトル表示区間で `pair 39` は個別発行されず、`0xff10`（`pair 16`）が 65 フレーム鳴って停止した直後に `0xff0c`（`pair 12`）へ切り替わる構造であった。
+
+### 22.3 v37 自動検証結果（ヘッドレス DuckStation + GDB）
+
+1. **Suite A（起動・オプション・サウンドテスト■停止・タイトル復帰）**
+   - 起動直後はノーマル（`mode=0, playing=0`）。オプションでアレンジへ切替（`opt_latch=1, mode=1`）。
+   - サウンドテスト No.1（`pair 0`）：`playing=1, irq_hits=6, underruns=0, cd_errors=0, svm_max=22`、影レコード `(0, 1, 0, 72, 72, '0xff00', 0)` が正常存在。
+   - **■停止ボタン**：即時 `playing=0, cur_pair=-1, drain_stops=1, svm_max=24, recs=[]`。
+   - オプション→タイトル復帰（`0x9E`）：フリーズ無し、タイトル画面描画正常、アレンジ `pair 32` 再生正常（`irq_hits=19, irq_missed=0, und=0, err=0`）。
+2. **プロローグ→サブタイトル→合体デモ→操作開始（原作ベースライン対照）**
+   - 全イベントの開始・停止が原作ベースラインと 1 対 1 で一致。合体デモの描画破壊なし。
+   - SPU IRQ 243/243 ヒット（`irq_missed=0, underruns=0, cd_errors=0`）。
+   - 曲別開始遅延：タイトル（`pair 32`）**72f (1.20s)**、プロローグ（`pair 34`）**35f (0.58s)**、**マップ1（`pair 16`）18f (0.30s)**、警告/発進（`pair 12`）**15f (0.25s)**。
+3. **Suite D（操作開始→ターン終了→敵フェイズ `pair 24`→2ターン目増援 `pair 1`）**
+   - 第1話マップ1で「ターン終了」を実行し、敵フェイズ（`pair 24 / 0xff18`）の全敵5機移動〜2ターン目ライディーン増援（`pair 1 / 0xff01`）〜会話（「わぁ、また出てきやがった」）まで**フリーズ無し・テキスト文字化け無し**で通過。
+   - 9曲連続再生の累計：`irq_hits=377, irq_missed=0, underruns=0, cd_errors=0`。
+
+### 22.4 配布成果物（v37）
+
+- 保存先（Google Drive）：`Projects/romhack-srw-neo/agent-work/SRW_NEW_STAGE3_v37_20270102`
+- `v37.chd`：402,351,956 bytes、`chdman verify` 合格、SHA-256 `c6fbff2850d96dabbce7ad67f38fe70bf6ac8c133280ac237b0fbf7e7f1a74bb`
+- `SRW_NEW_STAGE3_v37_CHD.zip`（無圧縮ZIP）：SHA-256 `c7ec534a46defe55dafc3c534d5b447f3f722d36d8054b7f964654dbba260112`
+- 分割ZIP（各 <95 MB、結合後SHA-256一致確認済み）：`SRW_NEW_STAGE3_v37_CHD.zip.001..005` + `PARTS_SHA256.txt` + `SHA256SUMS.txt`
+
+
+---
+
+## 23. v38：SpuVmKeyOn フック先修正による全場面の原曲重なり解消とSPUボイス実測検証（2027-01-02）
+
+### 23.1 v37 本人試用報告と根本原因
+
+2027-01-02 14:59〜15:11 の本人実機試用で、v37 には以下の退行（v36 では未発生）が報告された：
+- アレンジへ切り替えてタイトルへ戻るとノーマル（原曲）が先に流れ、そこへアレンジが重なって流れる。
+- プロローグ・マップを含む**全場面で原曲とアレンジが重なって鳴る**。
+
+`SLPS_005.50` の逆アセンブルおよび DuckStation + GDB による `libsnd` ボイステーブル実測（`_svm_voice` `0x80079E68` / `_svm_sreg_buf` `0x80079CC4`）により、原因を100%特定した：
+- v36 は native レコード自体を抑止して原曲を黙らせていたが、v37 で影レコード方式へ移行した際、SEQ ノート発音抑止フックを誤って **`0x80048E84`（`SpuVmSetSeqVol`：MIDI CC7/10/11 音量更新、`0x8003F230/284/2E4` から呼ばれる）** に設置していた。
+- 真の **`SpuVmKeyOn` は `0x80048028`** であり、`_SsNoteOn`（`0x8003EFBC` 内 `0x8003F068`）と SE 用の `0x800488DC`（`seq_sep_no = 0x21`）の2か所のみから呼ばれる。
+- そのため v37 では全曲で native SEQ ノートがそのまま SPU ボイス 0..21 へ発音され続け、タイトル（`pair 32`）の 60 tick セトル待機中から 17〜21 ボイスが鳴り始め、アレンジ（ボイス 22..23）が重なっていた（ヘッドレス実測で再現確認済み）。
+
+### 23.2 v38 の修正内容
+
+- `tools/build_stage3_candidate.py`・`driver/arrange/arrange_entry.S`・`driver/arrange/arrange.c`：
+  1. `arrange_hook_seq_keyon` のパッチ先を `0x80048E84` → **`0x80048028`（真の `SpuVmKeyOn`）** へ変更（遅延スロット `addiu $sp, $sp, -320`、退避命令 `move $v1, $a0`、再開先 `0x80048030`。新規確保済みの 320B フレーム先頭 `0($sp)..31($sp)` にレジスタ退避し、SEQ ティックスタックの追加消費は 0 バイト）。
+  2. 曲中にノーマル→アレンジへ切り替えた場合（オプション画面の `pair 33` やマップ内システム設定）にも既存の発音中ボイスが鳴り残らないよう、`arrange_tick()` の切替時に **`SpuVmSeqKeyOff`（`0x80048BB0`）** で該当 `seq_id` のボイスを即時キーオフしつつ影レコードを保持し、直ちにアレンジ再生を開始する。
+  3. 影レコード統一モデル（サウンドテスト■停止・敵フェイズ `pair 24` ソフトロック解消）、3系統 CD 排他制御、開始遅延短縮（`ARRANGE_HEAD_SLOTS=4` 等）はすべて維持。
+
+### 23.3 SPUボイス実測による検証結果（ヘッドレス DuckStation + GDB）
+
+`_svm_voice`（`0x80079E68`）＋`_svm_sreg_buf`（`0x80079CC4`）で BGM レコード（`0xffxx`）に紐づくアクティブボイス数（`BGM_VOICES`）を実測した対照結果：
+
+| 検証項目 | v37（修正前） | v38（修正後） |
+|---|---|---|
+| 起動→タイトル（ノーマル） | `BGM_VOICES = 21` | `BGM_VOICES = 21`（原曲正常） |
+| オプション→アレンジ切替（`pair 33`） | 未切替 | 即時 `pair 33` 開始（`irq=5`） |
+| サウンドテスト No.1（`pair 0`）再生→■停止 | 重なり発生 | `BGM_VOICES = 0`、■停止で即時 `play=0, recs=[], svm=24` |
+| オプション→タイトル復帰（`pair 32`、60fセトル含む4.5s間 0.5s刻み） | **`BGM_VOICES = 17..21`（重なり再現）** | **全サンプル `BGM_VOICES = 0`**（セトル中も再生中も完全無音） |
+| アレンジ→ノーマル切替→タイトル復帰 | — | `mode=0, play=0, BGM_VOICES = 18`（原曲復帰正常） |
+| NEW GAME→プロローグ(`34`)→マップ1(`16`)→発進/合体(`12`)→敵フェイズ(`24`)→2T増援(`1`) | 重なり発生 | **全BGMペアで `BGM_VOICES = 0`**、SE（`0x00ac` 等）は正常発音、敵フェイズ通過（`df=1138`/20s）、SPU IRQ **369/369**、`underruns=0, cd_errors=0` |
+
+### 23.4 配布成果物（v38）
+
+- 保存先（Google Drive）：`Projects/romhack-srw-neo/agent-work/SRW_NEW_STAGE3_v38_20270102`
+- `v38.chd`：402,352,061 bytes、`chdman verify` 合格、SHA-256 `604c85c8740b971cad0ab8acec2221043a43440431b023d8179f31830ecdfda0`
+- `SRW_NEW_STAGE3_v38_CHD.zip`（無圧縮ZIP）：SHA-256 `2ab4a4de6da1ed829c4f596ef5469e5b064d57a4843c4620dd4307298905dd35`
+- 分割ZIP（各 <95 MB、結合後SHA-256一致確認済み）：`SRW_NEW_STAGE3_v38_CHD.zip.001..005` + `PARTS_SHA256.txt` + `SHA256SUMS.txt`
+
+
+---
+
+## 24. v39：XA音声・同期CD読込の完全2方向排他（合体デモ暗転ノイズ／Turn 2 MAP/ANIME.DAT破損修正）と戦闘スキップ条件の確定（2027-01-02）
+
+### 24.1 v38 本人試用報告と根本原因
+
+2027-01-02 の v38 本人試用で、原曲重なり解消が確認された一方、以下の2件が報告された：
+1. **合体デモ（第1話・ボルテスV）**：スキップ（v015 の自動 `voltes_scene2_cut`）後のボイス（`0x0045`「ファァイブッ！！」）が流れず、デモ終了後に暗転のままノイズが鳴り続けて復帰しない。
+2. **戦闘スキップ**：確認画面で□を押しても戦闘スキップが機能していないように見える。
+
+DuckStation + GDB 実走（v015 基準比較含む）により、以下3つの原因を100%特定した：
+
+1. **XA 音声再生とアレンジ CD ストリームの衝突（合体デモ暗転ノイズ）**：
+   - `native_cd_busy()` の監視マスクが `0x800FE2D0` の `0x200` のみで、XA 再生フラグ `0x1C0`（bit 6/7/8）を見ていなかった。さらに `cd_pump` が `libcd` の `CdReadyCallback` にセットした `cb_read`（`0x8004E0F8`）が、アレンジ停止後も `0x8005B924` / `0x8005BC60` に残留し、XA 音声開始時にゾンビコールバックとして誤動作していた。
+2. **同期ネイティブ CD 読込 `0x80032A18` との 2 方向排他漏れ（Turn 1 敵フェイズ直後の `MAP/ANIME.DAT` 破損→Turn 2 戦闘確認クラッシュ）**：
+   - `0x80032A18` は `0x800785EC` を参照するのみで `0x800FE2D0 & 0x200` を見ずに `cd_prepare`（`0x80032C08`）→`cd_pump`（`0x80032DA0`）を呼ぶ。アレンジ側の `S->cd_busy == 1` と重なると `cd_wait` 内の `arrange_tick()` が同一 `libcd` チャネルへ割り込み、`MAP/ANIME.DAT`（64 KiB）が 7 セクタ（`0x3800`B）で打ち切られて `0x8017B800` 以降がゴミ化し、Turn 2 ターゲット確定時に `0x8014D504` で DBE クラッシュを起こしていた（v015／v39 ノーマルでは未発生）。
+3. **戦闘スキップ未発動の原因（v015 共通仕様・設定条件）**：
+   - DuckStation の **`VRAMSize = 2MB`** 設定下では、PS1 SDK `ResetGraph(0)` が `0x800612A0`（`GPU_type`）へ `3` を書き込む。v015 の `map_normal_presentation_guard`（`tools/map_normal_presentation_guard.py:107`）は安全ガードとして `*(uint8_t*)0x800612A0 == 0`（標準 1MB VRAM）を要求するため、`VRAMSize = 2MB` では **v015・v39 ともに** `normal_admit` が拒否して通常 3D 戦闘へフォールバックする。
+   - `0x800612A0 == 0`（標準 **1MB VRAM**）では、Turn 2 戦闘確認（獣士バイザンガ vs ボルテスV）で□単独押下により v015・v39 アレンジ・v39 ノーマルのすべてで F 風マップ戦闘スキップ（ダメージ表示・HP ゲージ・反撃・マップ復帰）が同一に動作することを確認した。
+   - あわせて攻撃側□の受付条件（`docs/PLAYER_SQUARE_ACCEPTANCE_TIMING.md`）：最終確認画面（戦闘曲準備完了後）で**一度全ボタンを離してから□を単独で押す**必要があり、攻撃側□は元仕様どおり決定 SE が鳴らない（反撃側□は SE1 が鳴る）。
+
+### 24.2 v39 の修正内容
+
+- `driver/arrange/arrange.c`・`driver/arrange/arrange.h`・`driver/arrange/arrange_entry.S`：
+  1. `native_cd_busy()` の監視マスクを `0x0200` → `0x03C0`（`cd_pump` 0x200 | XA 0x1C0）へ拡張し、`clear_stale_cd_ready_cb()` で `0x8005B924` / `0x8005BC60` の残留 `cb_read`（`0x8004E0F8`）を確実にクリア。
+  2. XA 開始フック（`0x80033524`・`0x8003359C` → `arrange_on_xa_enter`）を追加し、XA 音声開始前にアレンジ側 CD 読込を同期ドレイン＆コールバック清掃。
+  3. **2 方向 CD ミューテックス**として `cd_prepare`（`0x80032C0C`、遅延スロット `addiu $sp, $sp, -296` 維持）に 1 語フック `arrange_hook_cd_prepare` → `arrange_on_cd_prepare(req_ptr)` を追加。ネイティブ読込（`req_ptr != S->cd_req`）開始時に `g_native_cd_hold = 1` とし、アレンジの未完了リードを `cd_service(1)` で同期ドレイン＋`clear_stale_cd_ready_cb()`＋`0x800FE2D0 |= 0x200` を即設定して競合を完全遮断。
+- `tools/build_stage3_candidate.py`・`tools/resident_loader.py`：
+  - 上記 3 フック（`0x80033524`, `0x8003359C`, `0x80032C0C`）をパッチテーブルへ登録し、`resident_loader.py` のパッチ上限アサーションを `<= 40` → `<= 48`（現在 41 パッチ、`NEWBOOT.EXE` は 4096B 枠内）へ更新。
+
+### 24.3 検証結果（ヘッドレス DuckStation + GDB）
+
+| 検証項目 | 結果 |
+|---|---|
+| 合体デモ（アレンジ、自動 `voltes_scene2_cut`） | **PASS**：`0x0045` 再生・完了後、暗転ノイズなし・マップ1復帰（`0xff10`, `play=1 pair=16`, `underruns=0, cd_errors=0`） |
+| 合体デモ（ノーマル） | **PASS**：`0x0045` 再生・マップ1復帰（`0xff10`, `underruns=0, cd_errors=0`） |
+| 合体デモ（アレンジ＋t=8s Start 押下） | **PASS**：`saw_45=True, xa_after_45=True, map_ok=True`、`underruns=0, cd_errors=0` |
+| Turn 1 敵フェイズ→Turn 2 戦闘確認（アレンジ、`MAP/ANIME.DAT` 監視） | **PASS**：`0x8017B800 = 46875b2ec9af42a0`, `blk1 = 0x252` を完全維持、DBE なし |
+| 戦闘スキップ（Turn 2 獣士バイザンガ vs ボルテスV、`VRAM 1MB` / `0x800612A0=0`） | **PASS**：v015・v39 アレンジ・v39 ノーマルすべてで `VALID=1, MAGIC=NRP1`、F 風マップ戦闘（-498 / 反撃 -321 / HP ゲージ）→マップ復帰を確認 |
+| SPU 回帰（タイトルノーマル／オプション切替／サウンドテスト再生＆■停止／タイトルアレンジ／プロローグ） | **PASS**：アレンジ中は全サンプル `BGM_VOICES = 0`、■停止で即時 `play=0, recs=[], svm=24`、`underruns=0, cd_errors=0` |
+
+### 24.4 配布成果物（v39）
+
+- 保存先（Google Drive）：`Projects/romhack-srw-neo/agent-work/SRW_NEW_STAGE3_v39_20270102`（[フォルダ](https://drive.google.com/drive/folders/16jHfIKImKN64RRFYF2m6kOfRLyamOmf9)）
+- `SRW_NEW_STAGE3_v39.chd`：402,352,377 bytes、`chdman verify` 合格、SHA-256 `10f6f0ed6ea58c62423b1806f7ee7d01dfc5d15fc1d15fa2f2e8b935baac3e22`
+- `SRW_NEW_STAGE3_v39.zip`（無圧縮 ZIP、402,352,501 bytes）：SHA-256 `69622df025d940252935b2e59390573c177c4f0e4d14e496a9677230c9178792`
+- 分割 ZIP（各 70 MiB、全 6 パート）：`SRW_NEW_STAGE3_v39.zip.001`〜`.006` + `SHA256SUMS`
+- **試用時の推奨設定（DuckStation）**：RAM `8MB` または `16MB`、**VRAM `1MB`（デフォルトのまま）**（`2MB` にすると v015 戦闘スキップの安全ガード `0x800612A0 == 0` が通常戦闘へフォールバックします）。
