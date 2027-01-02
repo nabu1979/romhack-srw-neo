@@ -717,21 +717,20 @@ arrange_hook_rec_stop:
 
     .globl arrange_hook_seq_keyon
 arrange_hook_seq_keyon:
-    /* Patch at 0x80048E84: j arrange_hook_seq_keyon
-     * Delay slot 0x80048E88: addiu $sp, $sp, -56 (already ran!)
-     * Displaced word at 0x80048E88: sw $s2, 32($sp) */
-    addu  $t0, $sp, $zero
-    addiu $sp, $sp, -48
-    addiu $t1, $zero, -8
-    and   $sp, $sp, $t1
-    sw    $s7, 44($sp)
-    sw    $t0, 40($sp)
-    sw    $ra, 36($sp)
-    sw    $gp, 32($sp)
-    sw    $a0, 28($sp)
-    sw    $a1, 24($sp)
-    sw    $a2, 20($sp)
-    sw    $a3, 16($sp)
+    /* v38: Hook real SpuVmKeyOn at 0x80048028 (v37 mistakenly hooked
+     * 0x80048E84 which is SpuVmSetSeqVol).
+     * Patch at 0x80048028: j arrange_hook_seq_keyon
+     * Delay slot 0x8004802C: addiu $sp, $sp, -320 (already ran!)
+     * Displaced word at 0x8004802C: move $v1, $a0 (addu $v1, $a0, $zero)
+     * Save caller regs inside the freshly allocated 320-byte frame at
+     * 0($sp)..31($sp) so zero extra bytes are pushed on the tick stack. */
+    sw    $s7, 28($sp)
+    sw    $ra, 24($sp)
+    sw    $gp, 20($sp)
+    sw    $a0, 16($sp)
+    sw    $a1, 12($sp)
+    sw    $a2, 8($sp)
+    sw    $a3, 4($sp)
     addu  $s7, $sp, $zero
     lui   $gp, GAME_GP_HI
     addiu $gp, $gp, GAME_GP_LO
@@ -739,21 +738,19 @@ arrange_hook_seq_keyon:
     jal   arrange_on_seq_keyon
     nop
     addu  $sp, $s7, $zero
-    lw    $a3, 16($sp)
-    lw    $a2, 20($sp)
-    lw    $a1, 24($sp)
-    lw    $a0, 28($sp)
-    lw    $gp, 32($sp)
-    lw    $ra, 36($sp)
-    lw    $t0, 40($sp)
-    lw    $s7, 44($sp)
-    addu  $sp, $t0, $zero
+    lw    $a3, 4($sp)
+    lw    $a2, 8($sp)
+    lw    $a1, 12($sp)
+    lw    $a0, 16($sp)
+    lw    $gp, 20($sp)
+    lw    $ra, 24($sp)
+    lw    $s7, 28($sp)
     beqz  $v0, .Lskip_seq_keyon
     nop
-    sw    $s2, 32($sp)
-    j     0x80048e8c
+    addu  $v1, $a0, $zero
+    j     0x80048030
     nop
 .Lskip_seq_keyon:
-    addiu $sp, $sp, 56
+    addiu $sp, $sp, 320
     jr    $ra
     nop

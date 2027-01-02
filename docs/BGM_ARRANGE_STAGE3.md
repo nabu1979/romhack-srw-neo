@@ -2029,3 +2029,46 @@ v36 までの未達要件（サウンドテスト■停止、敵フェイズの�
 - `v37.chd`：402,351,956 bytes、`chdman verify` 合格、SHA-256 `c6fbff2850d96dabbce7ad67f38fe70bf6ac8c133280ac237b0fbf7e7f1a74bb`
 - `SRW_NEW_STAGE3_v37_CHD.zip`（無圧縮ZIP）：SHA-256 `c7ec534a46defe55dafc3c534d5b447f3f722d36d8054b7f964654dbba260112`
 - 分割ZIP（各 <95 MB、結合後SHA-256一致確認済み）：`SRW_NEW_STAGE3_v37_CHD.zip.001..005` + `PARTS_SHA256.txt` + `SHA256SUMS.txt`
+
+
+---
+
+## 23. v38：SpuVmKeyOn フック先修正による全場面の原曲重なり解消とSPUボイス実測検証（2027-01-02）
+
+### 23.1 v37 本人試用報告と根本原因
+
+2027-01-02 14:59〜15:11 の本人実機試用で、v37 には以下の退行（v36 では未発生）が報告された：
+- アレンジへ切り替えてタイトルへ戻るとノーマル（原曲）が先に流れ、そこへアレンジが重なって流れる。
+- プロローグ・マップを含む**全場面で原曲とアレンジが重なって鳴る**。
+
+`SLPS_005.50` の逆アセンブルおよび DuckStation + GDB による `libsnd` ボイステーブル実測（`_svm_voice` `0x80079E68` / `_svm_sreg_buf` `0x80079CC4`）により、原因を100%特定した：
+- v36 は native レコード自体を抑止して原曲を黙らせていたが、v37 で影レコード方式へ移行した際、SEQ ノート発音抑止フックを誤って **`0x80048E84`（`SpuVmSetSeqVol`：MIDI CC7/10/11 音量更新、`0x8003F230/284/2E4` から呼ばれる）** に設置していた。
+- 真の **`SpuVmKeyOn` は `0x80048028`** であり、`_SsNoteOn`（`0x8003EFBC` 内 `0x8003F068`）と SE 用の `0x800488DC`（`seq_sep_no = 0x21`）の2か所のみから呼ばれる。
+- そのため v37 では全曲で native SEQ ノートがそのまま SPU ボイス 0..21 へ発音され続け、タイトル（`pair 32`）の 60 tick セトル待機中から 17〜21 ボイスが鳴り始め、アレンジ（ボイス 22..23）が重なっていた（ヘッドレス実測で再現確認済み）。
+
+### 23.2 v38 の修正内容
+
+- `tools/build_stage3_candidate.py`・`driver/arrange/arrange_entry.S`・`driver/arrange/arrange.c`：
+  1. `arrange_hook_seq_keyon` のパッチ先を `0x80048E84` → **`0x80048028`（真の `SpuVmKeyOn`）** へ変更（遅延スロット `addiu $sp, $sp, -320`、退避命令 `move $v1, $a0`、再開先 `0x80048030`。新規確保済みの 320B フレーム先頭 `0($sp)..31($sp)` にレジスタ退避し、SEQ ティックスタックの追加消費は 0 バイト）。
+  2. 曲中にノーマル→アレンジへ切り替えた場合（オプション画面の `pair 33` やマップ内システム設定）にも既存の発音中ボイスが鳴り残らないよう、`arrange_tick()` の切替時に **`SpuVmSeqKeyOff`（`0x80048BB0`）** で該当 `seq_id` のボイスを即時キーオフしつつ影レコードを保持し、直ちにアレンジ再生を開始する。
+  3. 影レコード統一モデル（サウンドテスト■停止・敵フェイズ `pair 24` ソフトロック解消）、3系統 CD 排他制御、開始遅延短縮（`ARRANGE_HEAD_SLOTS=4` 等）はすべて維持。
+
+### 23.3 SPUボイス実測による検証結果（ヘッドレス DuckStation + GDB）
+
+`_svm_voice`（`0x80079E68`）＋`_svm_sreg_buf`（`0x80079CC4`）で BGM レコード（`0xffxx`）に紐づくアクティブボイス数（`BGM_VOICES`）を実測した対照結果：
+
+| 検証項目 | v37（修正前） | v38（修正後） |
+|---|---|---|
+| 起動→タイトル（ノーマル） | `BGM_VOICES = 21` | `BGM_VOICES = 21`（原曲正常） |
+| オプション→アレンジ切替（`pair 33`） | 未切替 | 即時 `pair 33` 開始（`irq=5`） |
+| サウンドテスト No.1（`pair 0`）再生→■停止 | 重なり発生 | `BGM_VOICES = 0`、■停止で即時 `play=0, recs=[], svm=24` |
+| オプション→タイトル復帰（`pair 32`、60fセトル含む4.5s間 0.5s刻み） | **`BGM_VOICES = 17..21`（重なり再現）** | **全サンプル `BGM_VOICES = 0`**（セトル中も再生中も完全無音） |
+| アレンジ→ノーマル切替→タイトル復帰 | — | `mode=0, play=0, BGM_VOICES = 18`（原曲復帰正常） |
+| NEW GAME→プロローグ(`34`)→マップ1(`16`)→発進/合体(`12`)→敵フェイズ(`24`)→2T増援(`1`) | 重なり発生 | **全BGMペアで `BGM_VOICES = 0`**、SE（`0x00ac` 等）は正常発音、敵フェイズ通過（`df=1138`/20s）、SPU IRQ **369/369**、`underruns=0, cd_errors=0` |
+
+### 23.4 配布成果物（v38）
+
+- 保存先（Google Drive）：`Projects/romhack-srw-neo/agent-work/SRW_NEW_STAGE3_v38_20270102`
+- `v38.chd`：402,352,061 bytes、`chdman verify` 合格、SHA-256 `604c85c8740b971cad0ab8acec2221043a43440431b023d8179f31830ecdfda0`
+- `SRW_NEW_STAGE3_v38_CHD.zip`（無圧縮ZIP）：SHA-256 `2ab4a4de6da1ed829c4f596ef5469e5b064d57a4843c4620dd4307298905dd35`
+- 分割ZIP（各 <95 MB、結合後SHA-256一致確認済み）：`SRW_NEW_STAGE3_v38_CHD.zip.001..005` + `PARTS_SHA256.txt` + `SHA256SUMS.txt`

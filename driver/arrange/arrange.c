@@ -973,10 +973,11 @@ uint32_t arrange_on_dfc(uint32_t cmd, uint32_t ra)
     return 1;
 }
 
-/* v37: Suppress SPU note key-on (0x80048E84, SEQ-only SpuVmKeyOn)
- * for shadow SEQ records.  Lets SsSeqPlay, SsSeqSetVol, SsSeqGetVol,
- * and SsSeqSetDecrescendo run 100% natively while emitting 0 SPU
- * voices and 100% digital silence for diverted pairs. */
+/* v38: Suppress SPU note key-on at real SpuVmKeyOn (0x80048028,
+ * called from _SsNoteOn 0x8003F068 for SEQ and 0x800488DC with
+ * seq_sep_no=0x21 for SE).  Lets SsSeqPlay, SsSeqSetVol, SsSeqGetVol,
+ * SsSeqSetDecrescendo, and all SEs run 100% natively while emitting
+ * 0 SPU voices and 100% digital silence for diverted shadow SEQs. */
 uint32_t arrange_on_seq_keyon(uint32_t seq_sep_no)
 {
     uint32_t i;
@@ -1128,13 +1129,27 @@ void arrange_tick(void)
             S->pending_min_age = 0;
             start_fade();
         } else if (mode == MODE_ARRANGE && !S->playing &&
+                   S->start_stage == 0 &&
                    S->native_pair >= 0 &&
                    arrange_pair_payload[S->native_pair] >= 0) {
-            /* Same deferral for the takeover: native_stop blocks
-             * the same way, so it is serviced from the next hook
-             * context, which then starts the arrange payload. */
-            S->deferred_takeover_pair = S->native_pair;
+            /* Shadow-record takeover: immediately silence any
+             * already-ringing voices of this native SEQ via
+             * SpuVmSeqKeyOff (0x80048BB0) while keeping its record
+             * alive as our muted shadow, then start arrange. */
+            int32_t tp = S->native_pair;
+            uint32_t i;
+            typedef void (*seq_keyoff_fn)(int16_t);
+            seq_keyoff_fn keyoff = (seq_keyoff_fn)(uintptr_t)0x80048BB0u;
+            for (i = 0; i < 32u; i++) {
+                uintptr_t rec = 0x80081C18u + i * 28u;
+                uint16_t cmd = *(volatile uint16_t *)(rec + 8u);
+                if (cmd == (uint16_t)(0xff00u | (uint32_t)tp)) {
+                    int16_t sid = *(volatile int16_t *)(rec + 2u);
+                    if (sid >= 0) keyoff(sid);
+                }
+            }
             S->native_pair = -1;
+            begin_start_gated(arrange_pair_payload[tp], tp, 0);
         }
     }
     /* v33: a diverted direct-path start can lose its first

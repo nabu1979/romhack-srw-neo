@@ -56,10 +56,10 @@ REC_STOP_ADDR = 0x8003552C
 REC_STOP_BEFORE = 0x27BDFFE8      # addiu $sp, $sp, -0x18
 REC_STOP_NEXT_ADDR = 0x80035530
 REC_STOP_NEXT_BEFORE = 0xAFB00010 # sw $s0, 0x10($sp)
-SEQ_KEYON_ADDR = 0x80048E84
-SEQ_KEYON_BEFORE = 0x27BDFFC8      # addiu $sp, $sp, -56
-SEQ_KEYON_NEXT_ADDR = 0x80048E88
-SEQ_KEYON_NEXT_BEFORE = 0xAFB20020 # sw $s2, 32($sp)
+SEQ_KEYON_ADDR = 0x80048028
+SEQ_KEYON_BEFORE = 0x27BDFEC0      # addiu $sp, $sp, -320
+SEQ_KEYON_NEXT_ADDR = 0x8004802C
+SEQ_KEYON_NEXT_BEFORE = 0x00801821 # move $v1, $a0
 # The event interpreter's subcommand table entry for sub 0x0D
 # (the "wait for the driver" command): redirected to a resident
 # stub that reports completion while a diverted direct-path
