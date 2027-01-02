@@ -67,12 +67,12 @@ typedef void (*wait_fn)(uint32_t, uint32_t);
 void native_issue_real(uint32_t a0, uint32_t a1);
 void native_stop_real(uint32_t a0, uint32_t a1);
 
-static void native_issue(uint32_t a0, uint32_t a1)
+static void __attribute__((unused)) native_issue(uint32_t a0, uint32_t a1)
 {
     native_issue_real(a0, a1);
 }
 
-static void native_stop(uint32_t a0, uint32_t a1)
+static void __attribute__((unused)) native_stop(uint32_t a0, uint32_t a1)
 {
     native_stop_real(a0, a1);
 }
@@ -295,6 +295,22 @@ static int slot_tagged(uint32_t src_slot)
 
 /* Start an async read of `slots` slot pairs beginning at source
  * slot src_slot into the window.  Caller clamps the geometry. */
+/* True whenever either the high-level FS busy word (0x800785EC) OR
+ * the low-level cd_pump active flag (0x800FE2D0 bit 0x200) is set.
+ * Checking both prevents our CD reads from ever racing direct
+ * cd_pump callers (Title/Prologue/Map/Battle/Enemy-comment loads). */
+static int native_cd_busy(void)
+{
+    if (*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD)
+        return 1;
+    if ((*(volatile uint32_t *)(uintptr_t)ARRANGE_CD_PUMP_FLAG_WORD) &
+        ARRANGE_CD_PUMP_BUSY_BIT)
+        return 1;
+    if (*(volatile int32_t *)(uintptr_t)0x8005BC4Cu > 0)
+        return 1;
+    return 0;
+}
+
 static void cd_start(uint32_t src_slot, uint32_t slots)
 {
     uint32_t file_off = ARRANGE_CONTAINER_BASE +
@@ -390,7 +406,7 @@ static void filler_tick(void)
 {
     uint32_t k;
     if (S->cd_busy || S->playing == 0) return;
-    if (*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD) return;
+    if (native_cd_busy()) return;
     /* The scan below steps in 512-block strides anchored at
      * abs_copied, whose phase modulo one slot is constant across a
      * whole pass (fills advance in whole slots except at the wrap
@@ -518,22 +534,24 @@ static void fill_ring_slot(void)
 /* Track start / stop                                                  */
 /* ------------------------------------------------------------------ */
 
+static void reserve_spu_voices(int reserve)
+{
+    *(volatile uint8_t *)(uintptr_t)ARRANGE_SVM_MAX_VOICE =
+        reserve ? 22u : 24u;
+}
+
 static void hard_stop(void)
 {
     evlog(4, 0, 0);
-    /* An in-flight CD read is NOT drained here: spinning would
-     * starve the pump's timebase (see the note at cd_service).
-     * A driver (re)init means the native side is taking the CD
-     * subsystem over, so the request is abandoned outright: the
-     * transfer may still land in the window, which is harmless
-     * (slot tags are only set by cd_service on completion, and
-     * the next start clears them all). */
     S->start_stage = 0;
     S->cd_busy = 0;
     if (S->spu_ready) {
+        asp_voice_volume(&S->spu, ARRANGE_VOICE_L, 0, 0);
+        asp_voice_volume(&S->spu, ARRANGE_VOICE_R, 0, 0);
         asp_key_off(&S->spu, voice_mask());
         asp_irq_ack(&S->spu);
     }
+    reserve_spu_voices(0);
     S->playing = 0;
     S->cur_pair = -1;
     S->cur_payload = -1;
@@ -562,10 +580,11 @@ static void begin_start_gated(int32_t payload, int32_t pair,
     S->start_ticks = 0;
     S->start_age = 0;
     S->start_min_age = min_age;
+    reserve_spu_voices(1);
     S->start_stage = 3; /* wait for CD idle */
 }
 
-static void begin_start(int32_t payload, int32_t pair)
+static void __attribute__((unused)) begin_start(int32_t payload, int32_t pair)
 {
     begin_start_gated(payload, pair, 0);
 }
@@ -593,6 +612,7 @@ static void finish_start(void)
     } else {
         asp_key_off(&S->spu, voice_mask());
     }
+    reserve_spu_voices(1);
     asp_clear_masks(&S->spu, voice_mask());
     asp_voice_setup(&S->spu, ARRANGE_VOICE_L, ARRANGE_SPU_RING_L,
                     (uint16_t)S->pitch, (uint16_t)S->vol,
@@ -631,6 +651,7 @@ static void start_service(void)
             S->cd_errors++;
             S->cd_busy = 0;
             S->start_stage = 0;
+            if (!S->playing) reserve_spu_voices(0);
         }
         return;
     }
@@ -654,15 +675,16 @@ static void start_service(void)
          * game.  The native load for an issued pair starts before
          * the issue reaches this resident, so waiting for a
          * sustained FS idle serialises the two users. */
-        if (*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD) {
+        if (native_cd_busy()) {
             S->start_ticks = 0;
             return;
         }
-        if (++S->start_ticks < 20u) return;
+        if (++S->start_ticks < 6u) return;
         S->start_ticks = 0;
         /* CD idle: issue the RAS2 header read. */
         uint32_t hdr_off = ARRANGE_CONTAINER_BASE +
                            cfg->offset_sectors * 2048u;
+        *(volatile uint32_t *)(uintptr_t)ARRANGE_HDRBUF = 0;
         mem_zero(S->cd_req, sizeof S->cd_req);
 #ifdef ARRANGE_DIAG
         *(volatile uint32_t *)(uintptr_t)0x80250C0Cu =
@@ -686,8 +708,17 @@ static void start_service(void)
             hdr[9] != ARRANGE_SLOT_BLOCKS ||
             hdr[10] != cfg->file_sectors) {
             evlog(8, 1u, S->start_pair);
+            if (S->start_age < 240u) {
+                /* Transient CD contention during module transition: wait
+                 * 15 ticks and retry the 1-sector header read cleanly. */
+                S->start_min_age = S->start_age + 15u;
+                S->start_ticks = 0;
+                S->start_stage = 3;
+                return;
+            }
             S->cd_errors++;
             S->start_stage = 0;
+            if (!S->playing) reserve_spu_voices(0);
             return;
         }
         S->total_blocks = hdr[5];
@@ -725,7 +756,7 @@ static void start_service(void)
         }
         /* Same shared-sequencer rule as the header stage: do not
          * start a chunk while the native FS is active. */
-        if (*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD)
+        if (native_cd_busy())
             return;
         chunk = S->start_head - S->start_next;
         room = ARRANGE_WINDOW_SLOTS -
@@ -756,136 +787,32 @@ static void start_service(void)
  * the deferred one naturally).  If no hook fires for a while the
  * action simply waits, matching the original setting semantics
  * (applies from the next BGM command). */
-static void service_deferred(void)
-{
-    uint32_t mode;
-    /* The SEQ tick does not run in the title/options menus while
-     * no sequence is active (measured: tick crumb frozen there),
-     * so the setting-word sync also runs here, in hook context:
-     * the options->title transition fires a stop hook, and BGM
-     * issues fire on every screen change in game, which are the
-     * points by which a commit must have landed. */
-    sync_setting_words();
-    mode = read_mode();
-    /* A toggle back before servicing cancels the deferred action. */
-    if (mode != MODE_ARRANGE) S->deferred_takeover_pair = -1;
-    if (mode != MODE_NORMAL) S->deferred_issue_pair = -1;
-    if (S->deferred_takeover_pair >= 0) {
-        int32_t pair = S->deferred_takeover_pair;
-        S->deferred_takeover_pair = -1;
-        native_stop((uint32_t)pair,
-                    *(volatile uint32_t *)(uintptr_t)0x80115EECu);
-        if (S->mode == MODE_ARRANGE && !S->playing &&
-            arrange_pair_payload[pair] >= 0)
-            begin_start(arrange_pair_payload[pair], pair);
-    }
-    if (S->deferred_issue_pair >= 0) {
-        int32_t pair = S->deferred_issue_pair;
-        S->deferred_issue_pair = -1;
-        S->native_pair = pair;
-        native_issue(0xff00u | (uint32_t)pair,
-                     *(volatile uint32_t *)(uintptr_t)0x80115EECu);
-    }
-}
-
 uint32_t arrange_on_issue(uint32_t a0, uint32_t a1)
 {
-    uint32_t pair;
-    int32_t payload;
-    CRUMB(0x31);
-    service_deferred();
-#ifdef ARRANGE_DIAG
-    *(volatile uint32_t *)(uintptr_t)0x80250C18u = a0;
-    *(volatile uint32_t *)(uintptr_t)0x80250C1Cu = a1;
-#endif
-    if ((a0 & 0xff00u) != 0xff00u) return 1; /* SE path: native */
-    pair = a0 & 0xffu;
-    if (pair >= ARRANGE_PAIR_COUNT) return 1;
-    S->direct_fake_pair = -1; /* a queued command supersedes
-                               * any direct-path wait release */
-    S->mode = read_mode();
-    payload = arrange_pair_payload[pair];
-    if (S->mode == MODE_ARRANGE && payload >= 0) {
-        /* If this pair is somehow playing natively (mode was
-         * normal when it was issued), stop it natively first. */
-        if (S->native_pair == (int32_t)pair) {
-            native_stop(pair, a1);
-            S->native_pair = -1;
-        }
-        if (S->playing) {
-            /* Fade the current stream, then start the new one. */
-            S->pending_payload = payload;
-            S->pending_pair = (int32_t)pair;
-            S->pending_min_age = 0;
-            start_fade();
-        } else {
-            begin_start(payload, (int32_t)pair);
-        }
-        return 0;
-    }
-    /* Native path: any live stream fades out. */
-    if (S->playing) {
-        S->pending_payload = -1;
-        start_fade();
-    }
-    S->native_pair = (int32_t)pair;
+    (void)a0;
+    (void)a1;
+    CRUMB(0x20);
+    sync_setting_words();
+    /* v37: shadow-record model.  Every native issue runs untouched so
+     * the native 32-slot sound record pool stays 100% consistent.
+     * BGM diversion happens at the single SsSeqPlay choke point
+     * (snd_dfc, 0x80034DFC), and native SEQ volume is muted to (0,0)
+     * at set_vol (0x80035854). */
     return 1;
 }
 
 uint32_t arrange_on_stop(uint32_t a0, uint32_t a1)
 {
-    uint32_t pair = a0 & 0xffu;
-    S->direct_fake_pair = -1; /* see arrange_on_issue */
     CRUMB(0x30);
-    service_deferred();
-#ifdef ARRANGE_DIAG
-    *(volatile uint32_t *)(uintptr_t)0x80250C10u = a0;
-    *(volatile uint32_t *)(uintptr_t)0x80250C14u = a1;
-    /* Call counter in the first word past the state struct
-     * (state ends at 0x80250AD8; the exception ring starts at
-     * 0x80250B00, so 0x80250AD8..0x80250B00 is free). */
-    *(volatile uint32_t *)(uintptr_t)0x80250AD8u += 1u;
-#endif
-    /* The game/module's BGM management stops BGM with command
-     * 0x30 against the BGM work area (a1 = 0x80190000), not with
-     * the 0xFF00|pair form: measured at this hook (dozens of calls
-     * during boot/navigation and on NEW GAME, where it stopped a
-     * playing arrange stream).  The options module's exit stop
-     * uses command 0x9E against the same work area (measured at
-     * this hook on the options->title transition, ra =
-     * 0x800C04D8, with an arrange stream playing): passing it
-     * through left the stream running while the native stop
-     * reconfigured the shared SPU state, which killed the
-     * stream's IRQ and left the state machine in a zombie
-     * "playing" state (irq_missed climbing, no IRQ hits) — the
-     * freeze reported on returning from the sound test.  Treat
-     * both forms as a stop of the arrange stream when one is
-     * playing or starting; with nothing playing, pass through so
-     * the native stop still runs for native tracks.  The sound
-     * test's own stop button does NOT come through this entry at
-     * all (hook call count unchanged across confirmed button
-     * presses) — it stops the native sequencer directly, so it
-     * cannot stop the arrange stream; known limitation. */
+    sync_setting_words();
+    /* v37: on bulk BGM stop (0x30) or options-exit reset (0x9E),
+     * cleanly disarm our SPU IRQ and silence voices 22/23 BEFORE
+     * letting the native stop run.  Always return 1 so native records
+     * and the command queue never leak or wedge. */
     if ((a0 == 0x30u || a0 == 0x9eu) && a1 == 0x80190000u) {
-        if (S->start_stage != 0) S->start_stage = 0;
-        if (S->playing) {
-            S->pending_payload = -1;
-            start_fade();
-            return 0;
-        }
-        return 1;
-    }
-    (void)a1;
-    /* A stop for a track that is still starting cancels the
-     * pending start. */
-    if (S->start_stage != 0 && (int32_t)pair == S->start_pair)
-        S->start_stage = 0;
-    if (S->playing && (int32_t)pair == S->cur_pair) {
         S->pending_payload = -1;
-        start_fade();
-        return 0;
+        if (S->start_stage != 0 || S->playing) hard_stop();
     }
-    if ((int32_t)pair == S->native_pair) S->native_pair = -1;
     return 1;
 }
 
@@ -1008,13 +935,90 @@ uint32_t arrange_on_sub08(uint32_t pair)
  * from any other return address, and non-0xFF commands,
  * proceed natively.  Returns 1 = proceed native, 0 = the
  * native start is suppressed (the stream takes the pair). */
-#define DFC_RA_SUB10 0x800C0C84u
+/* v37: Unified BGM start observer at snd_dfc (0x80034DFC), the sole
+ * caller of SsSeqPlay in SLPS_005.50.  Always returns 1 so the native
+ * shadow record starts and stays alive (SsSeqIsPlay == 1) while
+ * arrange_on_set_vol keeps its volume at (0, 0). */
 uint32_t arrange_on_dfc(uint32_t cmd, uint32_t ra)
 {
-    if (ra != DFC_RA_SUB10) return 1;
+    uint32_t pair, mode;
+    int32_t payload;
+    (void)ra;
+    sync_setting_words();
     if ((cmd & 0xff00u) != 0xff00u) return 1;
-    if ((cmd & 0xffu) >= ARRANGE_PAIR_COUNT) return 1;
-    return arrange_on_sub08(cmd & 0xffu) ? 0 : 1;
+    pair = cmd & 0xffu;
+    if (pair >= ARRANGE_PAIR_COUNT) return 1;
+    mode = read_mode();
+    S->mode = mode;
+    payload = arrange_pair_payload[pair];
+    if (mode == MODE_ARRANGE && payload >= 0) {
+        /* Only Title (pair 32) needs a 60-tick settle for its
+         * unflagged background graphics load; Map 1, Prologue, Sound
+         * Test, Battle, etc. start immediately (settle = 0). */
+        uint32_t settle = (pair == 32u) ? 60u : 0u;
+        if (S->playing) {
+            S->pending_payload = payload;
+            S->pending_pair = (int32_t)pair;
+            S->pending_min_age = settle;
+            start_fade();
+        } else {
+            begin_start_gated(payload, (int32_t)pair, settle);
+        }
+        return 1;
+    }
+    /* Normal mode or exception pair: stop any active arrange stream. */
+    S->pending_payload = -1;
+    if (S->start_stage != 0 || S->playing) hard_stop();
+    S->native_pair = (int32_t)pair;
+    return 1;
+}
+
+/* v37: Suppress SPU note key-on (0x80048E84, SEQ-only SpuVmKeyOn)
+ * for shadow SEQ records.  Lets SsSeqPlay, SsSeqSetVol, SsSeqGetVol,
+ * and SsSeqSetDecrescendo run 100% natively while emitting 0 SPU
+ * voices and 100% digital silence for diverted pairs. */
+uint32_t arrange_on_seq_keyon(uint32_t seq_sep_no)
+{
+    uint32_t i;
+    int16_t seq_id;
+    if (read_mode() != MODE_ARRANGE) return 1;
+    seq_id = (int16_t)(seq_sep_no & 0xffu);
+    for (i = 0; i < 32u; i++) {
+        uintptr_t rec = 0x80081C18u + i * 28u;
+        if (*(volatile int16_t *)(rec + 2u) == seq_id) {
+            uint16_t cmd = *(volatile uint16_t *)(rec + 8u);
+            if ((cmd & 0xff00u) == 0xff00u) {
+                uint32_t pair = cmd & 0xffu;
+                if (pair < ARRANGE_PAIR_COUNT &&
+                    arrange_pair_payload[pair] >= 0) {
+                    return 0; /* suppress note for shadow SEQ */
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+/* v37: Unified BGM stop observer at rec_stop (0x8003552C).  Catches
+ * Sound Test stop button, stop_by_id, drain, scene/demo transitions,
+ * and every other native record retirement. */
+void arrange_on_rec_stop(uint32_t rec_addr)
+{
+    uint16_t cmd = *(volatile uint16_t *)(uintptr_t)(rec_addr + 8u);
+    if ((cmd & 0xff00u) != 0xff00u) return;
+    {
+        uint32_t pair = cmd & 0xffu;
+        if (pair >= ARRANGE_PAIR_COUNT) return;
+        if (S->start_stage != 0 && S->start_pair == (int32_t)pair) {
+            S->start_stage = 0;
+            if (!S->playing) reserve_spu_voices(0);
+        }
+        if (S->playing && S->cur_pair == (int32_t)pair) {
+            S->pending_payload = -1;
+            hard_stop();
+            S->drain_stops++;
+        }
+    }
 }
 
 /* ---- v33: stop observation at the command-queue drain ----
@@ -1145,7 +1149,7 @@ void arrange_tick(void)
         S->cur_pair != S->direct_fake_pair &&
         arrange_pair_payload[S->direct_fake_pair] >= 0 &&
         mode == MODE_ARRANGE &&
-        !*(volatile uint32_t *)(uintptr_t)ARRANGE_FS_BUSY_WORD) {
+        !native_cd_busy()) {
         begin_start_gated(arrange_pair_payload[S->direct_fake_pair],
                           S->direct_fake_pair,
                           ARRANGE_DIRECT_SETTLE_TICKS);

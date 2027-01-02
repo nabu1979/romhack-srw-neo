@@ -50,6 +50,16 @@ DRAIN_BEFORE = 0x8F835B68    # lw $v1, 0x5b68($gp)
 # first instruction, verified at build time.
 DFC_ADDR = 0x80034DFC
 DFC_BEFORE = 0x27BDFFE8      # addiu $sp, $sp, -0x18
+# v37 hook sites: rec_stop (0x8003552C) and set_vol (0x80035854).
+# 2-word patches: entry+0 = j hook, entry+4 = addiu $sp, $sp, -0x18.
+REC_STOP_ADDR = 0x8003552C
+REC_STOP_BEFORE = 0x27BDFFE8      # addiu $sp, $sp, -0x18
+REC_STOP_NEXT_ADDR = 0x80035530
+REC_STOP_NEXT_BEFORE = 0xAFB00010 # sw $s0, 0x10($sp)
+SEQ_KEYON_ADDR = 0x80048E84
+SEQ_KEYON_BEFORE = 0x27BDFFC8      # addiu $sp, $sp, -56
+SEQ_KEYON_NEXT_ADDR = 0x80048E88
+SEQ_KEYON_NEXT_BEFORE = 0xAFB20020 # sw $s2, 32($sp)
 # The event interpreter's subcommand table entry for sub 0x0D
 # (the "wait for the driver" command): redirected to a resident
 # stub that reports completion while a diverted direct-path
@@ -268,16 +278,16 @@ def generate_stage3(original, target, map_bytes, music_profile,
     stage3_patches = [
         (ISSUE_ADDR, DISPLACED_LW, _j(int(sym['arrange_hook_issue'], 16))),
         (STOP_ADDR, DISPLACED_LW, _j(int(sym['arrange_hook_stop'], 16))),
-        (APPLY_B_ADDR, APPLY_B_BEFORE,
-         _j(int(sym['arrange_hook_apply_b'], 16))),
-        (APPLY_A_ADDR, APPLY_A_BEFORE,
-         _j(int(sym['arrange_hook_apply_a'], 16))),
-        (DRAIN_ADDR, DRAIN_BEFORE,
-         _j(int(sym['arrange_hook_drain'], 16))),
         (DFC_ADDR, DFC_BEFORE,
          _j(int(sym['arrange_hook_dfc'], 16))),
-        (SUB0D_TABLE_ADDR, SUB0D_TABLE_BEFORE,
-         int(sym['arrange_sub0d'], 16)),
+        (REC_STOP_ADDR, REC_STOP_BEFORE,
+         _j(int(sym['arrange_hook_rec_stop'], 16))),
+        (REC_STOP_NEXT_ADDR, REC_STOP_NEXT_BEFORE,
+         REC_STOP_BEFORE),
+        (SEQ_KEYON_ADDR, SEQ_KEYON_BEFORE,
+         _j(int(sym['arrange_hook_seq_keyon'], 16))),
+        (SEQ_KEYON_NEXT_ADDR, SEQ_KEYON_NEXT_BEFORE,
+         SEQ_KEYON_BEFORE),
         (DRIVER_INIT_ADDR, JAL_DRIVER_INIT_OLD,
          _j(int(sym['arrange_hook_driver_init'], 16))),
         (LABEL_MONO_ADDR, LABEL_MONO_BEFORE, LABEL_ARRANGE_AFTER),

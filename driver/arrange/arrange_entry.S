@@ -674,3 +674,86 @@ exc_chain:
     nop
     .set  reorder
 #endif /* ARRANGE_DIAG */
+
+    .section .text
+    .set noreorder
+/* v37: rec_stop (0x8003552C) and set_vol (0x80035854) observer hooks.
+ * Both run on arrange_drain_stack_top (stack-switched trampoline)
+ * because rec_stop is called from the sound manager's pump on its
+ * small dedicated stack. */
+    .globl arrange_hook_rec_stop
+arrange_hook_rec_stop:
+    addu  $t0, $sp, $zero
+    addiu $sp, $sp, -48
+    addiu $t1, $zero, -8
+    and   $sp, $sp, $t1
+    sw    $s7, 44($sp)
+    sw    $t0, 40($sp)
+    sw    $ra, 36($sp)
+    sw    $gp, 32($sp)
+    sw    $a0, 28($sp)
+    sw    $a1, 24($sp)
+    sw    $a2, 20($sp)
+    sw    $a3, 16($sp)
+    addu  $s7, $sp, $zero
+    lui   $gp, GAME_GP_HI
+    addiu $gp, $gp, GAME_GP_LO
+    lw    $sp, arrange_drain_stack_top
+    jal   arrange_on_rec_stop
+    nop
+    addu  $sp, $s7, $zero
+    lw    $a3, 16($sp)
+    lw    $a2, 20($sp)
+    lw    $a1, 24($sp)
+    lw    $a0, 28($sp)
+    lw    $gp, 32($sp)
+    lw    $ra, 36($sp)
+    lw    $t0, 40($sp)
+    lw    $s7, 44($sp)
+    addu  $sp, $t0, $zero
+    sw    $s0, 16($sp)
+    j     0x80035534
+    nop
+
+    .globl arrange_hook_seq_keyon
+arrange_hook_seq_keyon:
+    /* Patch at 0x80048E84: j arrange_hook_seq_keyon
+     * Delay slot 0x80048E88: addiu $sp, $sp, -56 (already ran!)
+     * Displaced word at 0x80048E88: sw $s2, 32($sp) */
+    addu  $t0, $sp, $zero
+    addiu $sp, $sp, -48
+    addiu $t1, $zero, -8
+    and   $sp, $sp, $t1
+    sw    $s7, 44($sp)
+    sw    $t0, 40($sp)
+    sw    $ra, 36($sp)
+    sw    $gp, 32($sp)
+    sw    $a0, 28($sp)
+    sw    $a1, 24($sp)
+    sw    $a2, 20($sp)
+    sw    $a3, 16($sp)
+    addu  $s7, $sp, $zero
+    lui   $gp, GAME_GP_HI
+    addiu $gp, $gp, GAME_GP_LO
+    lw    $sp, arrange_drain_stack_top
+    jal   arrange_on_seq_keyon
+    nop
+    addu  $sp, $s7, $zero
+    lw    $a3, 16($sp)
+    lw    $a2, 20($sp)
+    lw    $a1, 24($sp)
+    lw    $a0, 28($sp)
+    lw    $gp, 32($sp)
+    lw    $ra, 36($sp)
+    lw    $t0, 40($sp)
+    lw    $s7, 44($sp)
+    addu  $sp, $t0, $zero
+    beqz  $v0, .Lskip_seq_keyon
+    nop
+    sw    $s2, 32($sp)
+    j     0x80048e8c
+    nop
+.Lskip_seq_keyon:
+    addiu $sp, $sp, 56
+    jr    $ra
+    nop

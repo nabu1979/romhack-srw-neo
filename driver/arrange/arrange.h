@@ -35,7 +35,7 @@
 #define ARRANGE_WINDOW_SLOTS 128u /* 128 slot pairs = 2 MiB */
 #define ARRANGE_WINDOW_BYTES \
     (ARRANGE_WINDOW_SLOTS * 2u * ARRANGE_SLOT_BYTES)
-#define ARRANGE_HEAD_SLOTS 16u    /* slot pairs cached before key-on */
+#define ARRANGE_HEAD_SLOTS 4u    /* slot pairs cached before key-on */
 #define ARRANGE_CHUNK_SLOTS 8u    /* slot pairs per CD request */
 #define ARRANGE_LOOKAHEAD_SLOTS 96u
 #define ARRANGE_FADE_TICKS 43u    /* ~0.72 s at a 60 Hz tick */
@@ -48,6 +48,9 @@
 #define ARRANGE_SYS_WORD 0x800FECA0u
 #define ARRANGE_SYS_STRUCT 0x800FE9FCu
 #define ARRANGE_FS_BUSY_WORD 0x800785ECu
+#define ARRANGE_CD_PUMP_FLAG_WORD 0x800FE2D0u
+#define ARRANGE_CD_PUMP_BUSY_BIT 0x00000200u
+#define ARRANGE_SVM_MAX_VOICE 0x80081490u
 
 #define NATIVE_ISSUE 0x80034170u
 #define NATIVE_STOP 0x800342D4u
@@ -203,6 +206,8 @@ uint32_t arrange_on_apply_direct(uint32_t cmd_id, uint32_t ra,
                                  uint32_t is_a);
 uint32_t arrange_on_sub08(uint32_t pair);
 uint32_t arrange_on_drain(void);
+void arrange_on_rec_stop(uint32_t rec_addr);
+uint32_t arrange_on_seq_keyon(uint32_t seq_sep_no);
 void arrange_on_apply(uint32_t arrange);
 void arrange_on_driver_init(void);
 void arrange_tick(void);
