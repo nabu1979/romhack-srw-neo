@@ -252,6 +252,37 @@ def generate_stage3(original, target, map_bytes, music_profile,
     extension.extend(bytes((-len(extension)) % 16))
     arrange_init = int(arep['symbols']['arrange_init'], 16)
 
+    # --- GPU_type (0x800612A0) guard extension: accept 0 (1MB) or 3 (2MB) ---
+    # SLPS_005.50 libgpu takes identical 10/11-bit retail paths for GPU_type 0
+    # and 3 (only pre-retail types 1 and 2 use 12-bit encoding); VRAM geometry
+    # (1024x512 at 0x800612A4/A6) is unchanged. Accept 0 or 3, reject all else.
+    ng = c['normal_guard']
+    ng_off = ng['base'] - layout.CODE
+    ng_raw = core[ng_off:ng_off + ng['bytes']]
+    ng_words = struct.unpack('<%dI' % (len(ng_raw) // 4), ng_raw)
+    gtype_sig = (0x3c0f8006, 0x35ef12a0, 0x91e80000, 0x00000000, 0x240f0000)
+    gtype_hits = [i for i in range(len(ng_words) - 6)
+                  if ng_words[i:i + 5] == gtype_sig]
+    need(len(gtype_hits) == 1, 'unique GPU_type check in normal_guard')
+    gi = gtype_hits[0]
+    gtype_patch_addr = ng['base'] + (gi + 4) * 4
+    gtype_bne_word = ng_words[gi + 5]
+    need((gtype_bne_word >> 16) == 0x150f, 'GPU_type bne $t0, $t7, reject')
+    gtype_reject_addr = ng['labels']['reject']
+    gtype_resume_addr = ng['base'] + (gi + 7) * 4
+    gtype_stub_base = scatter.BASE + len(extension)
+    ga = loader.Asm(gtype_stub_base)
+    ga.b(4, 't0', 'zero', 'ok')
+    ga.i(9, 't7', 'zero', 3, 'addiu')
+    ga.b(4, 't0', 't7', 'ok')
+    ga.emit(_j(gtype_reject_addr), 'j normal_guard reject')
+    ga.nop()
+    ga.label('ok')
+    ga.emit(_j(gtype_resume_addr), 'j normal_guard resume')
+    ga.nop()
+    extension.extend(ga.finish())
+    extension.extend(bytes((-len(extension)) % 16))
+
     init, ia = base_integration.initializer(
         scatter.BASE + len(extension), meta['init_entry'],
         pm['adapter_entries']['init'], arrange_init)
@@ -268,6 +299,8 @@ def generate_stage3(original, target, map_bytes, music_profile,
                  if struct.unpack_from('<I', part, i)[0] == old_call]
     need(len(locations) == 1, 'unique prior asset-addon callback')
     edits.append((master['base'] + locations[0], old_call, new_call))
+    edits.append((gtype_patch_addr, 0x240f0000, _j(gtype_stub_base)))
+    edits.append((gtype_patch_addr + 4, gtype_bne_word, 0x00000000))
     sm = scatter.build(core, baseline[65536:], extension, edits)
     image = base_integration.replace_core_words(core, edits) + \
         baseline[65536:] + extension

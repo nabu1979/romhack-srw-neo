@@ -2122,3 +2122,64 @@ DuckStation + GDB 実走（v015 基準比較含む）により、以下3つの�
 - `SRW_NEW_STAGE3_v39.zip`（無圧縮 ZIP、402,352,501 bytes）：SHA-256 `69622df025d940252935b2e59390573c177c4f0e4d14e496a9677230c9178792`
 - 分割 ZIP（各 70 MiB、全 6 パート）：`SRW_NEW_STAGE3_v39.zip.001`〜`.006` + `SHA256SUMS`
 - **試用時の推奨設定（DuckStation）**：RAM `8MB` または `16MB`、**VRAM `1MB`（デフォルトのまま）**（`2MB` にすると v015 戦闘スキップの安全ガード `0x800612A0 == 0` が通常戦闘へフォールバックします）。
+
+
+---
+
+## 25. v40：VRAM 2MB（GPU_type 3）での戦闘スキップ対応（2027-01-02）
+
+### 25.1 原因と修正
+
+対象環境 DuckStation（RAM 16MB、VRAM 2MB、CD高速読込）では `0x800612A0` の `GPU_type` が 3 となる。v015 の `map_normal_presentation_guard` は初期実装として確認済みの値 0 のみを許可しており（`docs/DISPLAY_RECT_LAYOUT_FRONTIER.json`）、値 3 では通常戦闘へフォールバックしていた。
+
+`SLPS_005.50` の libgpu では、座標エンコード（PutDispEnv `0x80052730`、GP0 E1 `0x80053020`、E3 `0x80053100`、E4 `0x800531CC`、E5 `0x80053214`）が 12-bit 方式を使うのは GPU_type 1・2 のみ。ResetGraph 後の特殊処理は GPU_type 2 のみ。値 0 と 3 は同じ 10/11-bit 経路を通り、VRAM 配置（`0x800612A4/A6` = 1024×512）も同じ。
+
+`tools/build_stage3_candidate.py`：既存 legacy core を保持したまま拡張領域に判定スタブを追加し、`normal_guard` の `0x80209708` から分岐させる `core_edits` 2 語を登録。GPU_type **0 または 3** を許可し、それ以外（1、2、4〜255）は従来どおり拒否する。admit／shared_live の両方に適用され、他の表示条件チェックは変更なし。
+
+### 25.2 ビルド
+
+以下の tick フック指定が必須。指定を省くと 40 パッチになり、合体デモ後の暗転から復帰しない不良ビルドになる（初回 v40 ビルドで発生。削除済み・未配布）。
+
+```sh
+python3 tools/build_stage3.py \
+  --original /workspace/srw-neo/inputs/SLPS_005.50 \
+  --map /workspace/srw-neo/inputs/MAP.bin \
+  --f-effect /workspace/srw-neo/inputs/EFFECT.BIN \
+  --seq /workspace/srw-neo/inputs/BGM_SEQ.BIN \
+  --vab /workspace/srw-neo/inputs/BGM_VAB.BIN \
+  --container /workspace/srw-neo/audio/container.bin \
+  --output private/v40 \
+  --zig /workspace/srw-neo/tools/zig17/zig \
+  --audio-dir /workspace/srw-neo/audio \
+  --arrange-work private/v40_work \
+  --tick-hook 0x80041788 \
+  --tick-before 0x27bdffb8 \
+  --tick-asm 'addiu $sp, $sp, -0x48' \
+  --tick-return 0x8004178c
+
+python3 tools/build_stage3_media.py \
+  --track1 /workspace/srw-neo/inputs/track1.bin \
+  --track2 /workspace/srw-neo/inputs/track2.bin \
+  --artifacts private/v40 \
+  --output private/v40_media
+```
+
+再ビルドした v40 は 41 パッチ。アレンジ本体は v39g3 とバイト単位で同一（SHA-256 先頭 `9d9f3f9d76ca`）。
+
+### 25.3 検証（再ビルド版、コールドブート）
+
+| 検証項目 | 結果 |
+|---|---|
+| ノーマル VRAM 2MB：合体デモ→マップ1→2ターン目攻撃□ | PASS：暗転からマップ1復帰、マップ上スキップ（-498）、表示崩れなし、underruns=0, cd_errors=0 |
+| アレンジ VRAM 2MB：2ターン目攻撃□ | PASS：合体デモ後マップ1復帰、マップ上スキップ（-498）、マップ復帰、underruns=0, cd_errors=0 |
+| アレンジ VRAM 1MB 設定：2ターン目攻撃□ | PASS：マップ上スキップ、underruns=0, cd_errors=0。この DuckStation 環境では 1MB 設定でもゲーム側 GPU_type は 3 と読まれた |
+| 移動後攻撃□、敵フェイズ反撃□ | 未検証（テスト入力列の問題） |
+
+対象環境の推奨設定は **RAM 16MB、VRAM 2MB、CD高速読込**。§24 の「VRAM 1MB を推奨」は v39 以前に対する記述で、v40 では不要。
+
+### 25.4 配布成果物（v40）
+
+- Google Drive：`Projects/romhack-srw-neo/agent-work/SRW_NEW_STAGE3_v40_20270102`（[フォルダ](https://drive.google.com/drive/folders/1z4ze58Z6scL8GMfkyRe3acR2bTteRd6Q)）
+- `SRW_NEW_STAGE3_v40.chd`：402,352,390 bytes、chdman verify 合格、SHA-256 `7399a02db855fca009506110aef18fb543f34a890db58167083d9f9d697869a7`
+- `SRW_NEW_STAGE3_v40.zip`（無圧縮 ZIP、402,352,532 bytes）：SHA-256 `bda4cd304f2ca7653f8c13d995222ae63bc39637a6431d262834c36f819da375`
+- 分割 ZIP（各 70 MiB、全 6 パート）：`SRW_NEW_STAGE3_v40.zip.001`〜`.006` + `SHA256SUMS`
